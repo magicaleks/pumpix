@@ -10,8 +10,9 @@ use tokio::time::MissedTickBehavior;
 use crate::engine::event::Event;
 use crate::engine::strategy::Strategy;
 use crate::engine::{self, Engine};
-use crate::feed;
+use crate::feed::{self, Update};
 use crate::http::BoxError;
+use crate::pump::events::Logged;
 use crate::recording::Writer;
 
 const TICK: Duration = Duration::from_millis(100);
@@ -38,8 +39,8 @@ pub async fn run<S: Strategy>(settings: Settings, token: String, strategy: S) ->
     let mut log = File::create_new(settings.dir.join(format!("{start}.jsonl")))?;
     let mut recording = Writer::create(&settings.dir.join(format!("{start}.rec")))?;
     let mut engine = Engine::new(settings.engine, strategy);
-    let (events, mut feed) = unbounded_channel();
-    let stream = tokio::spawn(feed::run(settings.endpoint, token, events));
+    let (updates, mut feed) = unbounded_channel();
+    let stream = tokio::spawn(feed::run(settings.endpoint, token, None, updates));
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut notes = Vec::new();
@@ -47,8 +48,11 @@ pub async fn run<S: Strategy>(settings: Settings, token: String, strategy: S) ->
         let event = tokio::select! {
             biased;
             _ = tick.tick() => Event::Tick { time: now_ms() },
-            event = feed.recv() => match event {
-                Some(event) => event,
+            update = feed.recv() => match update {
+                Some(Update::Logged(Logged::Created { coin, .. })) => Event::Created(coin),
+                Some(Update::Logged(Logged::Trade(trade))) => Event::Trade(trade),
+                Some(Update::Gap { time }) => Event::Gap { time },
+                Some(Update::Landed(_)) => unreachable!("no wallet is followed"),
                 None => break,
             },
         };

@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 
 use crate::cursor::Cursor;
-use crate::engine::event::{Coin, Event, Place, Trade};
+use crate::engine::event::{Coin, Place, Trade};
 use crate::key::Key;
 use crate::pump::curve::Reserves;
 
@@ -29,11 +29,16 @@ const TRADE_FEES: usize = 32;
 const SHAREHOLDER: usize = 34;
 /// `bonding_curve` and `user` of `CreateEvent`.
 const CREATE_BEFORE_CREATOR: usize = 64;
-/// `token_total_supply` and `token_program` of `CreateEvent`.
-const CREATE_BEFORE_MAYHEM: usize = 40;
+const TOTAL_SUPPLY: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Logged {
+    Created { coin: Coin, token_program: Key },
+    Trade(Trade),
+}
 
 /// `None` for a mayhem coin or a curve not quoted in SOL.
-fn trade(data: &[u8], place: Place, time: f64) -> io::Result<Option<Event>> {
+fn trade(data: &[u8], place: Place, time: f64) -> io::Result<Option<Logged>> {
     let mut c = Cursor(data);
     let mint = Key(c.take()?);
     let sol = c.u64()?;
@@ -53,12 +58,12 @@ fn trade(data: &[u8], place: Place, time: f64) -> io::Result<Option<Event>> {
         return Ok(None);
     }
     let reserves = Reserves { virtual_token, virtual_sol };
-    Ok(Some(Event::Trade(Trade { mint, wallet, buy, tokens, sol, reserves, place, time })))
+    Ok(Some(Logged::Trade(Trade { mint, wallet, buy, tokens, sol, reserves, place, time })))
 }
 
 /// `None` for a mayhem coin or a curve that does not start as the standard one, such as one
 /// quoted in USDC.
-fn create(data: &[u8], place: Place, time: f64) -> io::Result<Option<Event>> {
+fn create(data: &[u8], place: Place, time: f64) -> io::Result<Option<Logged>> {
     let mut c = Cursor(data);
     for _ in 0..3 {
         c.skip_string()?;
@@ -69,14 +74,15 @@ fn create(data: &[u8], place: Place, time: f64) -> io::Result<Option<Event>> {
     c.skip(TIMESTAMP)?;
     let reserves = Reserves { virtual_token: c.u64()?, virtual_sol: c.u64()? };
     let real_token = c.u64()?;
-    c.skip(CREATE_BEFORE_MAYHEM)?;
+    c.skip(TOTAL_SUPPLY)?;
+    let token_program = Key(c.take()?);
     let mayhem = c.flag()?;
     let standard = !mayhem && reserves == Reserves::FRESH && real_token == Reserves::FRESH.real_token();
-    Ok(standard.then_some(Event::Created(Coin { mint, creator, place, time })))
+    Ok(standard.then_some(Logged::Created { coin: Coin { mint, creator, place, time }, token_program }))
 }
 
 /// Appends the trades and creations that pump itself logged, in log order.
-pub fn events(logs: &[String], place: Place, time: f64, out: &mut Vec<Event>) -> io::Result<()> {
+pub fn events(logs: &[String], place: Place, time: f64, out: &mut Vec<Logged>) -> io::Result<()> {
     let mut stack: Vec<&str> = Vec::new();
     for line in logs {
         let Some(rest) = line.strip_prefix("Program ") else { continue };
@@ -110,8 +116,17 @@ pub fn events(logs: &[String], place: Place, time: f64, out: &mut Vec<Event>) ->
     Ok(())
 }
 
+/// The code of the program error that failed a transaction, if it was one.
+pub fn error_code(logs: &[String]) -> Option<u32> {
+    logs.iter().find_map(|line| {
+        let (program, rest) = line.strip_prefix("Program ")?.split_once(' ')?;
+        let code = rest.strip_prefix("failed: custom program error: 0x").filter(|_| program != "log:")?;
+        u32::from_str_radix(code, 16).ok()
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const PLACE: Place = Place { slot: 5, tx: 2 };
@@ -151,7 +166,8 @@ mod tests {
         b.extend(1_073_000_000_000_000u64.to_le_bytes());
         b.extend(virtual_sol.to_le_bytes());
         b.extend(793_100_000_000_000u64.to_le_bytes());
-        b.extend([0; CREATE_BEFORE_MAYHEM]);
+        b.extend([0; TOTAL_SUPPLY]);
+        b.extend([4; 32]);
         b.extend([mayhem as u8, 0]);
         b.extend([0; 40]);
         b
@@ -161,13 +177,17 @@ mod tests {
         format!("Program data: {}", STANDARD.encode(event))
     }
 
-    fn decode(logs: &[String]) -> io::Result<Vec<Event>> {
+    pub(crate) fn trade_logs() -> [String; 2] {
+        [format!("Program {PROGRAM} invoke [1]"), data(&trade_event(false, QUOTE_SOL))]
+    }
+
+    fn decode(logs: &[String]) -> io::Result<Vec<Logged>> {
         let mut out = Vec::new();
         events(logs, PLACE, 1.0, &mut out)?;
         Ok(out)
     }
 
-    fn logged(event: &[u8]) -> io::Result<Vec<Event>> {
+    fn logged(event: &[u8]) -> io::Result<Vec<Logged>> {
         decode(&[format!("Program {PROGRAM} invoke [1]"), data(event)])
     }
 
@@ -195,7 +215,7 @@ mod tests {
             place: PLACE,
             time: 1.0,
         };
-        assert_eq!(decode(&logs).unwrap(), [Event::Trade(trade)]);
+        assert_eq!(decode(&logs).unwrap(), [Logged::Trade(trade)]);
     }
 
     #[test]
@@ -207,7 +227,8 @@ mod tests {
     #[test]
     fn only_a_standard_curve_is_created() {
         let coin = Coin { mint: Key([1; 32]), creator: Key([3; 32]), place: PLACE, time: 1.0 };
-        assert_eq!(logged(&create_event(false, 30_000_000_000)).unwrap(), [Event::Created(coin)]);
+        let created = Logged::Created { coin, token_program: Key([4; 32]) };
+        assert_eq!(logged(&create_event(false, 30_000_000_000)).unwrap(), [created]);
         assert_eq!(logged(&create_event(true, 30_000_000_000)).unwrap(), []);
         assert_eq!(logged(&create_event(false, 4_292_000_000)).unwrap(), []);
     }
@@ -215,5 +236,13 @@ mod tests {
     #[test]
     fn a_short_event_is_an_error() {
         assert!(logged(&trade_event(false, QUOTE_SOL)[..200]).is_err());
+    }
+
+    #[test]
+    fn the_error_code_is_that_of_a_program_and_not_of_its_text() {
+        let code = |line: &str| error_code(&["Program Other111 invoke [1]".to_string(), line.to_string()]);
+        assert_eq!(code("Program Other111 failed: custom program error: 0x1772"), Some(6002));
+        assert_eq!(code("Program log: failed: custom program error: 0x1772"), None);
+        assert_eq!(code("Program Other111 failed: exceeded CUs meter at BPF instruction"), None);
     }
 }

@@ -1,13 +1,10 @@
-use std::time::Duration;
-
+use hyper::http::uri::Authority;
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::time::timeout;
 
 use crate::http::Client;
 
 const HOST: &str = "api.telegram.org";
-const WAIT: Duration = Duration::from_secs(10);
 
 /// Messages to one chat. A failed delivery goes to stderr and is not repeated.
 pub struct Telegram(Option<UnboundedSender<String>>);
@@ -34,17 +31,13 @@ impl Telegram {
 }
 
 async fn deliver(path: String, chat: String, mut queue: UnboundedReceiver<String>) {
-    let mut client = Client::new(HOST);
+    let client = Client::new(Authority::from_static(HOST));
     while let Some(text) = queue.recv().await {
         let body = json!({ "chat_id": chat, "text": text }).to_string();
-        match timeout(WAIT, client.post(&path, body)).await {
-            Ok(Ok((200, _))) => {}
-            Ok(Ok((status, reply))) => eprintln!("[telegram] HTTP {status}: {}", String::from_utf8_lossy(&reply)),
-            Ok(Err(e)) => eprintln!("[telegram] {e}"),
-            Err(_) => {
-                eprintln!("[telegram] no answer in {WAIT:?}");
-                client = Client::new(HOST);
-            }
+        match client.post(&path, body).await {
+            Ok((200, _)) => {}
+            Ok((status, reply)) => eprintln!("[telegram] HTTP {status}: {}", String::from_utf8_lossy(&reply)),
+            Err(e) => eprintln!("[telegram] {e}"),
         }
     }
 }

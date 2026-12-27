@@ -8,6 +8,8 @@ pub mod key;
 pub mod pump;
 pub mod recording;
 pub mod report;
+pub mod rpc;
 pub mod run;
 pub mod solana;
 pub mod telegram;
+pub mod tpu;
