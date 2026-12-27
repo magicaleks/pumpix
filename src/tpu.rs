@@ -64,21 +64,24 @@ pub struct Tpu {
 }
 
 impl Tpu {
-    /// Reads the leader schedule and from then on keeps it fresh and the coming leaders connected.
-    pub async fn start(rpc: Arc<Rpc>) -> Result<Arc<Self>, BoxError> {
+    /// Reads the leader schedule.
+    pub async fn start(rpc: &Rpc) -> Result<Arc<Self>, BoxError> {
         let tpu = Arc::new(Self {
             endpoint: endpoint()?,
             slot: AtomicU64::new(0),
             route: RwLock::default(),
             connections: Mutex::default(),
         });
-        tpu.refresh(&rpc).await?;
-        tokio::spawn(tpu.clone().keep_fresh(rpc));
-        tokio::spawn(tpu.clone().keep_warm());
+        tpu.refresh(rpc).await?;
         Ok(tpu)
     }
 
-    /// Takes a slot seen in the feed.
+    /// Keeps the leader schedule fresh and the coming leaders connected, without end.
+    pub async fn serve(self: Arc<Self>, rpc: Arc<Rpc>) {
+        tokio::join!(self.keep_fresh(&rpc), self.keep_warm());
+    }
+
+    /// Takes a slot the chain has reached.
     pub fn seen(&self, slot: u64) {
         self.slot.fetch_max(slot, Ordering::Relaxed);
     }
@@ -92,11 +95,11 @@ impl Tpu {
         Ok(())
     }
 
-    async fn keep_fresh(self: Arc<Self>, rpc: Arc<Rpc>) {
+    async fn keep_fresh(&self, rpc: &Rpc) {
         let mut wait = REFRESH;
         loop {
             sleep(wait).await;
-            wait = match self.refresh(&rpc).await {
+            wait = match self.refresh(rpc).await {
                 Ok(()) => REFRESH,
                 Err(e) => {
                     eprintln!("[tpu] leader schedule: {e}");
@@ -106,7 +109,7 @@ impl Tpu {
         }
     }
 
-    async fn keep_warm(self: Arc<Self>) {
+    async fn keep_warm(self: &Arc<Self>) {
         let mut round = tokio::time::interval(WARM);
         round.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {

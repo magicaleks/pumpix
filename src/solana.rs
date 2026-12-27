@@ -159,7 +159,7 @@ pub fn sign(payer: &Keypair, instructions: &[Instruction], blockhash: [u8; 32]) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use ring::signature::{UnparsedPublicKey, ED25519};
@@ -175,6 +175,10 @@ mod tests {
 
     fn secret(public: Key) -> String {
         bs58::encode([SEED, public.0].concat()).into_string()
+    }
+
+    pub(crate) fn keypair() -> Keypair {
+        Keypair::from_base58(&secret(PUBLIC)).unwrap()
     }
 
     #[test]
@@ -229,7 +233,7 @@ mod tests {
 
     #[test]
     fn a_transaction_carries_the_signature_of_its_message() {
-        let payer = Keypair::from_base58(&secret(PUBLIC)).unwrap();
+        let payer = keypair();
         assert_eq!(payer.public, PUBLIC);
         let (transaction, signature) = sign(&payer, &compute_budget(1, 2, 3), [7; 32]);
         assert_eq!(transaction[0], 1);

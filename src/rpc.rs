@@ -94,14 +94,12 @@ struct Transaction {
 #[derive(Deserialize)]
 struct RawAccount {
     owner: Key,
-    lamports: u64,
     /// The data and the name of its encoding.
     data: (String, String),
 }
 
 pub struct Account {
     pub owner: Key,
-    pub lamports: u64,
     pub data: Vec<u8>,
 }
 
@@ -200,8 +198,8 @@ impl Rpc {
     pub async fn account(&self, key: &Key) -> Result<Option<Account>, BoxError> {
         let config = json!({ "encoding": "base64", "commitment": COMMITMENT });
         let answer: Answer<Option<RawAccount>> = self.call("getAccountInfo", json!([key, config])).await?;
-        let Some(RawAccount { owner, lamports, data }) = answer.value else { return Ok(None) };
-        Ok(Some(Account { owner, lamports, data: STANDARD.decode(data.0)? }))
+        let Some(RawAccount { owner, data }) = answer.value else { return Ok(None) };
+        Ok(Some(Account { owner, data: STANDARD.decode(data.0)? }))
     }
 
     pub async fn slot(&self) -> Result<u64, BoxError> {
@@ -283,15 +281,8 @@ mod tests {
             "slot":7,"transaction":["AA==","base64"],"transactionIndex":19,"version":"legacy"},"id":1}"#;
         let transaction: Option<Transaction> = result(reply).unwrap();
         let landed = landed([9; 64], &transaction.unwrap(), 1.0).unwrap();
-        let expected = Landed {
-            signature: [9; 64],
-            slot: 7,
-            result: Err(Some(6002)),
-            fee: 5000,
-            change: -5000,
-            trades: vec![],
-            time: 1.0,
-        };
+        let expected =
+            Landed { signature: [9; 64], slot: 7, result: Err(Some(6002)), fee: 5000, change: -5000, trades: vec![] };
         assert_eq!(landed, expected);
     }
 

@@ -1,6 +1,7 @@
 use hyper::http::uri::Authority;
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
 
 use crate::http::Client;
 
@@ -10,11 +11,11 @@ const HOST: &str = "api.telegram.org";
 pub struct Telegram(Option<UnboundedSender<String>>);
 
 impl Telegram {
-    /// Needs a running tokio runtime.
-    pub fn start(token: &str, chat: String) -> Self {
+    /// Needs a running tokio runtime. The task ends when `Self` is dropped and all is delivered.
+    pub fn start(token: &str, chat: String) -> (Self, JoinHandle<()>) {
         let (messages, queue) = unbounded_channel();
-        tokio::spawn(deliver(format!("/bot{token}/sendMessage"), chat, queue));
-        Self(Some(messages))
+        let delivery = tokio::spawn(deliver(format!("/bot{token}/sendMessage"), chat, queue));
+        (Self(Some(messages)), delivery)
     }
 
     /// Sends nothing, for a backtest.

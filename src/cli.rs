@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -12,11 +13,15 @@ use crate::engine::strategy::Strategy;
 use crate::engine::{self, Engine};
 use crate::http::BoxError;
 use crate::recording::{Input, Reader};
+use crate::rpc::Rpc;
+use crate::solana::Keypair;
 use crate::telegram::Telegram;
 use crate::{backtest, report, run};
 
-const USAGE: &str = "usage: live <settings> | replay <settings> <file.rec> | \
+const USAGE: &str = "usage: live <settings> | trade <settings> | replay <settings> <file.rec> | \
                      backtest <settings> <grid> <split YYYY-MM-DD> <file.rec>...";
+
+const DELIVERY: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,12 +35,25 @@ struct Settings<P> {
 pub fn main<P: DeserializeOwned, S: Strategy + Send>(build: impl Fn(P, Telegram) -> S) -> Result<(), BoxError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["live", settings] => {
-            let settings: Settings<P> = read(settings)?;
+        [command @ ("live" | "trade"), settings] => {
+            let mut settings: Settings<P> = read(settings)?;
             let env = |name: &str| std::env::var(name).map_err(|e| format!("{name}: {e}"));
+            let real = if *command == "trade" {
+                let settings = settings.run.trade.take().ok_or("run.trade is not in the settings")?;
+                let wallet = Keypair::from_base58(&env("WALLET_KEY")?)?;
+                Some(run::Real { settings, wallet, rpc: Rpc::new(&env("RPC_URL")?)? })
+            } else {
+                None
+            };
+            let token = env("SHYFT_XTOKEN")?;
             tokio::runtime::Runtime::new()?.block_on(async {
-                let telegram = Telegram::start(&env("TELEGRAM_BOT_TOKEN")?, env("TELEGRAM_CHAT_ID")?);
-                run::run(settings.run, env("SHYFT_XTOKEN")?, build(settings.strategy, telegram)).await
+                let (telegram, delivery) = Telegram::start(&env("TELEGRAM_BOT_TOKEN")?, env("TELEGRAM_CHAT_ID")?);
+                let result = run::run(settings.run, token, build(settings.strategy, telegram), real).await;
+                // The strategy is gone: its last messages go out and the delivery ends.
+                if tokio::time::timeout(DELIVERY, delivery).await.is_err() {
+                    eprintln!("[telegram] messages not delivered in {DELIVERY:?} are dropped");
+                }
+                result
             })
         }
         ["replay", settings, recording] => {

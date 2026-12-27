@@ -50,8 +50,6 @@ pub struct Landed {
     /// Change of the wallet's balance, lamports, fee included.
     pub change: i64,
     pub trades: Vec<Trade>,
-    /// When it was received, Unix ms.
-    pub time: f64,
 }
 
 impl Landed {
@@ -71,7 +69,6 @@ impl Landed {
             fee: meta.fee,
             change: after as i64 - before as i64,
             trades: trades.collect(),
-            time,
         })
     }
 }
@@ -342,7 +339,7 @@ mod tests {
     }
 
     fn landed(result: Result<(), Option<u32>>, trades: Vec<Trade>) -> Update {
-        Update::Landed(Landed { signature: [9; 64], slot: 11, result, fee: 5000, change: -650_000, trades, time: 1.0 })
+        Update::Landed(Landed { signature: [9; 64], slot: 11, result, fee: 5000, change: -650_000, trades })
     }
 
     #[test]

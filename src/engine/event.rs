@@ -176,8 +176,8 @@ pub enum Receipt {
         mint: Key,
         time: f64,
     },
-    /// The filled buy of a position still held is not on the chain: its block was dropped. A sale
-    /// in flight gets its own receipt all the same.
+    /// A filled buy is not on the chain: its block was dropped. A sale in flight gets its own
+    /// receipt all the same.
     Reverted {
         mint: Key,
         cost: u64,

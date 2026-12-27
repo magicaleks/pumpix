@@ -1,13 +1,15 @@
 //! Trades of a coin quoted in SOL, by the v3 instructions of pump.fun.
 
 use std::io;
+use std::ops::Range;
 
 use crate::cursor::Cursor;
 use crate::key::Key;
+use crate::pump::curve::Reserves;
 use crate::pump::events;
 use crate::solana::{ata, key, pda, Account, Instruction, SYSTEM, TOKEN};
 
-const PROGRAM: Key = key(events::PROGRAM);
+pub const PROGRAM: Key = key(events::PROGRAM);
 const WRAPPED_SOL: Key = key("So11111111111111111111111111111111111111112");
 
 /// Settings of the program.
@@ -23,6 +25,14 @@ const SELL_V3: [u8; 8] = [28, 146, 222, 119, 38, 196, 105, 213];
 const GLOBAL_ACCOUNT: [u8; 8] = [167, 232, 232, 177, 200, 108, 114, 127];
 /// `initialized` to `is_cashback_enabled` of `Global`.
 const GLOBAL_BEFORE_BUYBACK: usize = 733;
+
+/// `sha256("account:BondingCurve")[..8]`, the Anchor account discriminator.
+const CURVE_ACCOUNT: [u8; 8] = [23, 183, 248, 55, 96, 216, 172, 96];
+/// `real_token_reserves` to `token_total_supply` of `BondingCurve`.
+const CURVE_BEFORE_COMPLETE: usize = 24;
+/// Where `is_mayhem_mode`, `is_cashback_coin` and `quote_mint` lie in the account, all zero for
+/// a coin of the kind that `events` tells of. The oldest accounts end before them.
+const CURVE_KIND: Range<usize> = 81..115;
 
 /// Limits of compute units: a buy that also creates the token account, a sell that also closes
 /// it. The searches for addresses in the programs cost a different amount for each coin; the
@@ -42,6 +52,25 @@ pub fn buyback_wallet(global: &[u8]) -> io::Result<Key> {
     Ok(Key(c.take()?))
 }
 
+/// The account of a coin's curve.
+pub fn curve(mint: &Key) -> Key {
+    pda(&[b"bonding-curve", &mint.0], &PROGRAM)
+}
+
+/// Reserves from the data of a curve's account. `None` for a complete curve and for one of a
+/// mayhem or cashback coin, of a coin not quoted in SOL or of a very old one.
+pub fn reserves(curve: &[u8]) -> io::Result<Option<Reserves>> {
+    let mut c = Cursor(curve);
+    if c.take()? != CURVE_ACCOUNT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not the account of a curve"));
+    }
+    let reserves = Reserves { virtual_token: c.u64()?, virtual_sol: c.u64()? };
+    c.skip(CURVE_BEFORE_COMPLETE)?;
+    let complete = c.flag()?;
+    let ordinary = curve.get(CURVE_KIND).is_some_and(|kind| kind.iter().all(|&byte| byte == 0));
+    Ok((!complete && ordinary).then_some(reserves))
+}
+
 /// `limit` is the most to pay on a buy and the least to receive on a sell, lamports with fees.
 /// The token account of `user` must exist.
 pub fn trade(
@@ -53,7 +82,7 @@ pub fn trade(
     tokens: u64,
     limit: u64,
 ) -> Instruction {
-    let curve = pda(&[b"bonding-curve", &mint.0], &PROGRAM);
+    let curve = curve(&mint);
     let accounts = vec![
         Account::read(GLOBAL),
         Account::read(mint),
@@ -183,5 +212,24 @@ mod tests {
         assert!(buyback_wallet(&global[..772]).is_err());
         global[0] ^= 1;
         assert!(buyback_wallet(&global).is_err());
+    }
+
+    #[test]
+    fn the_reserves_are_those_of_a_curve_that_can_be_sold_to() {
+        let account = STANDARD
+            .decode(concat!(
+                "F7f4N2DYrGBjq9dH488DANqsI/wGAAAAYxPF+1HRAgDaAAAAAAAAAACAxqR+jQMAACEQmh5UtghpDu4EJizfTBXK7rOm",
+                "rGue9l4wUaCccfU3AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+            ))
+            .unwrap();
+        let live = Reserves { virtual_token: 1_072_999_999_974_243, virtual_sol: 30_000_000_218 };
+        assert_eq!(reserves(&account).unwrap(), Some(live));
+        for flag in [48, 81, 82, 83] {
+            let mut account = account.clone();
+            account[flag] = 1;
+            assert_eq!(reserves(&account).unwrap(), None, "{flag}");
+        }
+        assert_eq!(reserves(&account[..81]).unwrap(), None);
+        assert!(reserves(&account[1..]).is_err());
     }
 }

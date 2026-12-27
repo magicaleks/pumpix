@@ -1,6 +1,7 @@
 pub mod backtest;
 pub mod cli;
 pub mod cursor;
+pub mod desk;
 pub mod engine;
 pub mod feed;
 pub mod http;
@@ -13,3 +14,4 @@ pub mod run;
 pub mod solana;
 pub mod telegram;
 pub mod tpu;
+pub mod trade;

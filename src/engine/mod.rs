@@ -40,7 +40,7 @@ pub struct Settings {
     /// Time without trades after which a coin is dropped, or after a gap a position is given up
     /// on paper and sold for real.
     pub idle_ms: f64,
-    /// On paper: failed sales after which a position is abandoned.
+    /// Failed sales after which a position is abandoned.
     pub sell_attempts: u32,
 }
 
@@ -250,7 +250,8 @@ impl<S: Strategy> Engine<S> {
                 return self.handle(event, notes);
             }
             Receipt::Reverted { mint, cost, .. } => {
-                let holding = self.book.holding_mut(&mint).expect("a position whose buy is gone is held");
+                // It may have been given up meanwhile, its curve complete.
+                let Some(holding) = self.book.holding_mut(&mint) else { return };
                 holding.spent = cost;
                 if !matches!(holding.stage, Stage::Selling(_)) {
                     let event = self.abandon(&mint);
@@ -847,6 +848,15 @@ mod tests {
         assert!(matches!(notes[..], [Event::Abandoned { pnl: -100_005_000, .. }]), "{notes:?}");
         assert_eq!(engine.orders(), []);
         assert!(engine.idle());
+    }
+
+    #[test]
+    fn a_buy_may_turn_out_gone_after_its_position_was_given_up() {
+        let mut engine = real(Exit { take: Some(0.5), ..Exit::default() });
+        answer(&mut engine, BUY);
+        feed(&mut engine, [ours([FRESH, BOUGHT], 11), trade(A, [BOUGHT, DONE], 12, 0)]);
+        assert!(engine.idle());
+        assert_eq!(answer(&mut engine, Receipt::Reverted { mint: A, cost: 0, time: 13.0 * SLOT_MS }), []);
     }
 
     #[test]
