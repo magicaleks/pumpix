@@ -1,7 +1,7 @@
 //! Report of a backtest: the case is chosen on training trades and judged on holdout ones.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 use crate::engine::event::{Event, Position, Reason, Reject};
@@ -9,8 +9,20 @@ use crate::engine::DAY_MS;
 
 const MIN_DAYS: usize = 10;
 const SAMPLES: usize = 10_000;
-const COLUMNS: [&str; 11] =
-    ["trades", "PnL", "no best", "no top 1%", "mean", "median", "winners", "days", "drawdown", "abandoned", "open"];
+const COLUMNS: [&str; 12] = [
+    "trades",
+    "PnL",
+    "no best",
+    "no top 1%",
+    "mean",
+    "median",
+    "winners",
+    "days",
+    "drawdown",
+    "abandoned",
+    "open",
+    "halted",
+];
 
 #[derive(PartialEq, Debug)]
 enum End {
@@ -37,6 +49,8 @@ pub struct Ledger {
     /// In the order of closing.
     entries: Vec<Entry>,
     rejects: Vec<(Reject, u64)>,
+    /// UTC days since the epoch on which the daily loss limit refused a buy.
+    halted: BTreeSet<u64>,
 }
 
 impl Ledger {
@@ -48,6 +62,9 @@ impl Ledger {
                 match self.rejects.iter_mut().find(|(known, _)| *known == reject) {
                     Some((_, count)) => *count += 1,
                     None => self.rejects.push((reject, 1)),
+                }
+                if reject == Reject::DailyLoss {
+                    self.halted.insert((time / DAY_MS) as u64);
                 }
                 if cost > 0 {
                     let pnl = -(cost as i64);
@@ -87,6 +104,7 @@ struct Summary {
     drawdown: i64,
     abandoned: usize,
     open: usize,
+    halted: usize,
 }
 
 struct Quality {
@@ -100,7 +118,7 @@ struct Quality {
 
 impl Summary {
     /// `entries` go in the order of closing.
-    fn new<'a>(entries: impl Iterator<Item = &'a Entry>) -> Self {
+    fn new<'a>(entries: impl Iterator<Item = &'a Entry>, halted: usize) -> Self {
         let (mut pnls, mut returns, mut days) = (Vec::new(), Vec::new(), BTreeMap::new());
         let (mut pnl, mut peak, mut drawdown, mut abandoned, mut open) = (0, 0, 0, 0, 0);
         for entry in entries {
@@ -127,7 +145,7 @@ impl Summary {
             median: (returns[(trades - 1) / 2] + returns[trades / 2]) / 2.0,
             winners: pnls.iter().filter(|&&pnl| pnl > 0).count() as f64 / trades as f64,
         });
-        Self { trades, pnl, quality, days, drawdown, abandoned, open }
+        Self { trades, pnl, quality, days, drawdown, abandoned, open, halted }
     }
 
     /// Values of `COLUMNS`.
@@ -150,27 +168,31 @@ impl Summary {
             sol(self.drawdown),
             self.abandoned.to_string(),
             self.open.to_string(),
+            self.halted.to_string(),
         ]
     }
 }
 
 /// `split` is Unix ms. `cases` are labels, one per ledger, in the same order.
 pub fn print(cases: &[String], ledgers: &[Ledger], split: f64, out: &mut impl Write) -> io::Result<()> {
+    let split_day = (split / DAY_MS) as u64;
     let mut ranking: Vec<_> = cases
         .iter()
         .zip(ledgers)
         .map(|(case, ledger)| {
-            (case, ledger, Summary::new(ledger.entries.iter().filter(|e| e.opened < split && e.closed < split)))
+            let entries = ledger.entries.iter().filter(|e| e.opened < split && e.closed < split);
+            (case, ledger, Summary::new(entries, ledger.halted.range(..split_day).count()))
         })
         .collect();
     ranking.sort_by_key(|(_, _, training)| Reverse(training.quality.as_ref().map(|q| q.without_best)));
 
-    let day = date((split / DAY_MS) as u64);
+    let day = date(split_day);
     writeln!(out, "Training: trades opened before {day} UTC, cases sorted by PnL without the best trade")?;
     writeln!(out, "Amounts are in SOL, mean and median are returns on cost.")?;
     writeln!(out, "Failed buys are not trades, but their costs are in PnL, drawdown and days.")?;
     writeln!(out, "Days are profitable/active, an active day has a trade or a failed buy.")?;
-    writeln!(out, "Positions open at the end of a part are sold at the last price, on the day of opening.\n")?;
+    writeln!(out, "Positions open at the end of a part are sold at the last price, on the day of opening.")?;
+    writeln!(out, "Halted counts days cut short by the daily loss limit: such results do not compare.\n")?;
     let mut rows = vec![["case"].iter().chain(&COLUMNS).map(|c| c.to_string()).collect()];
     for (case, _, training) in &ranking {
         let mut row = vec![case.to_string()];
@@ -183,7 +205,7 @@ pub fn print(cases: &[String], ledgers: &[Ledger], split: f64, out: &mut impl Wr
         return writeln!(out, "No case has training trades, so none is chosen.");
     };
     let entries = || ledger.entries.iter().filter(|e| e.opened >= split);
-    let holdout = Summary::new(entries());
+    let holdout = Summary::new(entries(), ledger.halted.range(split_day..).count());
     writeln!(out, "Chosen case: {case}")?;
     writeln!(out, "Cases tried: {}. The more were tried, the more of the training result is luck.", cases.len())?;
     writeln!(out, "Holdout: trades opened from {day} UTC on. Holdout results of the other cases are not printed.\n")?;
@@ -378,11 +400,11 @@ mod tests {
     fn a_summary_of_five_trades() {
         let trades = [(1.0, 1.0, 3), (1.0, 1.0, -1), (2.0, 2.0, 2), (2.0, 2.0, -4), (3.0, 3.0, 1)];
         assert_eq!(
-            Summary::new(ledger(&trades).entries.iter()).cells(),
-            ["5", "1.0000", "-2.0000", "-2.0000", "2.0%", "10.0%", "60.0%", "2/3", "4.0000", "0", "0"]
+            Summary::new(ledger(&trades).entries.iter(), 0).cells(),
+            ["5", "1.0000", "-2.0000", "-2.0000", "2.0%", "10.0%", "60.0%", "2/3", "4.0000", "0", "0", "0"]
         );
         let loss_first = ledger(&[(1.0, 1.0, -2), (1.0, 1.0, 1)]);
-        assert_eq!(Summary::new(loss_first.entries.iter()).drawdown, 2_000_000_000);
+        assert_eq!(Summary::new(loss_first.entries.iter(), 0).drawdown, 2_000_000_000);
     }
 
     #[test]
@@ -393,6 +415,17 @@ mod tests {
         let report = report(&["stuck", "modest"], &[stuck, ledger(&[(1.0, 2.0, 1), (2.0, 3.0, 0)])]);
         assert_eq!(line(&report, "stuck")[1..4], ["3", "-7.0000", "-8.0000"]);
         assert!(report.contains("Chosen case: modest\n"), "{report}");
+    }
+
+    #[test]
+    fn days_stopped_by_the_loss_limit_are_counted_once_each_in_their_part() {
+        let mut ledger = ledger(&[(1.0, 2.0, 1)]);
+        for day in [3.0, 3.5, 19.9, 20.0] {
+            ledger.add(&Event::Rejected { mint: MINT, reject: Reject::DailyLoss, cost: 0, time: day * DAY_MS });
+        }
+        ledger.add(&rejected(1, 5.0));
+        let report = report(&["a"], &[ledger]);
+        assert_eq!(line(&report, "halted"), ["halted", "2", "1"]);
     }
 
     #[test]
@@ -413,7 +446,7 @@ mod tests {
     #[test]
     fn missing_trades_leave_empty_cells() {
         let nothing = report(&["a"], &[Ledger::default()]);
-        assert_eq!(line(&nothing, "a"), ["a", "0", "0.0000", "0/0", "0.0000", "0", "0"]);
+        assert_eq!(line(&nothing, "a"), ["a", "0", "0.0000", "0/0", "0.0000", "0", "0", "0"]);
         assert!(nothing.contains("No case has training trades"));
 
         let no_holdout = report(&["a"], &[ledger(&[(1.0, 2.0, 1)])]);
