@@ -90,12 +90,15 @@ impl Paper {
             .collect::<Vec<_>>()
             .into_iter()
             .map(|sent| {
-                let curve = book.coins.get_mut(&sent.mint).and_then(|c| c.reserves.as_mut());
-                let reserves = curve.expect("only coins with known reserves are taken");
+                let curve = book.coins.get_mut(&sent.mint).expect("only coins in the book are traded");
+                let block0 = sent.landing.slot == curve.created;
+                let reserves = curve.reserves.as_mut().expect("only coins with known reserves are taken");
                 let fill = match sent.tx {
-                    Tx::Buy { tokens, limit, .. } => curve::buy(tokens, *reserves).filter(|f| f.lamports <= limit),
+                    Tx::Buy { tokens, limit, .. } => {
+                        curve::buy(tokens, *reserves, block0).filter(|f| f.lamports <= limit)
+                    }
                     Tx::Sell(_) if reserves.real_token() == 0 => None,
-                    Tx::Sell(_) => Some(curve::sell(wallet[&sent.mint].tokens, *reserves)),
+                    Tx::Sell(_) => Some(curve::sell(wallet[&sent.mint].tokens, *reserves, block0)),
                 };
                 match (&sent.tx, fill) {
                     (Tx::Buy { .. }, Some(fill)) => {

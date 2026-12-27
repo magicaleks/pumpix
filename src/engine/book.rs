@@ -12,6 +12,8 @@ pub(super) struct Curve {
     seen: f64,
     /// Of the last trade.
     place: Place,
+    /// Slot of the creation.
+    pub created: u64,
     /// Not to be bought again: some of its trades are lost or a position in it was abandoned.
     pub closed: bool,
 }
@@ -97,7 +99,8 @@ impl Book {
                 }
                 let Entry::Vacant(entry) = self.coins.entry(coin.mint) else { return false };
                 let (seen, place) = (coin.time, coin.place);
-                entry.insert(Curve { reserves: Some(Reserves::FRESH), seen, place, closed: false });
+                let reserves = Some(Reserves::FRESH);
+                entry.insert(Curve { reserves, seen, place, created: place.slot, closed: false });
             }
             Event::Trade(trade) => {
                 let curve = self.coins.get_mut(&trade.mint).filter(|c| c.place <= trade.place);

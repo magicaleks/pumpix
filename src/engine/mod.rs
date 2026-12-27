@@ -132,7 +132,7 @@ impl<S: Strategy> Engine<S> {
     pub fn open(&self) -> impl Iterator<Item = (Position, i64)> + '_ {
         self.book.holdings.iter().map(|h| {
             let reserves = self.book.reserves(&h.position.mint).filter(|r| r.real_token() > 0);
-            let value = reserves.map_or(0, |r| curve::sell(h.position.tokens, r).lamports as i64);
+            let value = reserves.map_or(0, |r| curve::sell(h.position.tokens, r, false).lamports as i64);
             (h.position, value - self.spent(h, 1))
         })
     }
