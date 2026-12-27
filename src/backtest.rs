@@ -7,14 +7,15 @@ use crate::engine::event::Event;
 use crate::engine::strategy::Strategy;
 use crate::engine::Engine;
 use crate::http::BoxError;
-use crate::recording::Reader;
+use crate::recording::{Input, Reader};
 use crate::report::Ledger;
 
 /// Events given to one engine before the next takes its turn: a batch fits in the L2 cache.
 const BATCH: usize = 1024;
 
 /// Feeds `recordings`, one after another, to each of `engines`. The ledgers come in their order.
-/// Positions held at `split`, Unix ms, and at the end are valued at the last price.
+/// Positions held at `split`, Unix ms, and at the end are valued at the last price. Of a real
+/// session only the events are taken.
 pub fn run<S: Strategy + Send>(
     engines: Vec<Engine<S>>,
     recordings: &[PathBuf],
@@ -38,7 +39,11 @@ fn feed<S: Strategy>(runs: &mut [(Engine<S>, Ledger)], recordings: &[PathBuf], s
     let mut passed = false;
     for path in recordings {
         let named = |e: io::Error| format!("{}: {e}", path.display());
-        let mut events = Reader::open(path).map_err(named)?;
+        let mut events = Reader::open(path).map_err(named)?.filter_map(|input| match input {
+            Ok(Input::Event(event, now)) => Some(Ok((event, now))),
+            Ok(Input::Receipt(..) | Input::Stop(_)) => None,
+            Err(e) => Some(Err(e)),
+        });
         let Some((first, start)) = events.next().transpose().map_err(named)? else { continue };
         if let Some(end) = end {
             if start < end {

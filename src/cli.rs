@@ -9,9 +9,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::engine::strategy::Strategy;
-use crate::engine::Engine;
+use crate::engine::{self, Engine};
 use crate::http::BoxError;
-use crate::recording::Reader;
+use crate::recording::{Input, Reader};
 use crate::telegram::Telegram;
 use crate::{backtest, report, run};
 
@@ -40,16 +40,9 @@ pub fn main<P: DeserializeOwned, S: Strategy + Send>(build: impl Fn(P, Telegram)
         }
         ["replay", settings, recording] => {
             let settings: Settings<P> = read(settings)?;
-            let mut engine = Engine::new(settings.run.engine, build(settings.strategy, Telegram::off()));
             let mut out = BufWriter::new(std::io::stdout().lock());
-            let mut notes = Vec::new();
-            for item in Reader::open(Path::new(recording))? {
-                let (event, now) = item?;
-                engine.on(&event, now, &mut notes);
-                for note in notes.drain(..) {
-                    writeln!(out, "{}", serde_json::to_string(&note)?)?;
-                }
-            }
+            let strategy = build(settings.strategy, Telegram::off());
+            replay(settings.run.engine, strategy, Path::new(recording), &mut out)?;
             Ok(out.flush()?)
         }
         ["backtest", settings, grid, split, recordings @ ..] if !recordings.is_empty() => {
@@ -66,6 +59,32 @@ pub fn main<P: DeserializeOwned, S: Strategy + Send>(build: impl Fn(P, Telegram)
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// Prints the lines of the `.jsonl` written along with the recording.
+fn replay<S: Strategy>(
+    settings: engine::Settings,
+    strategy: S,
+    recording: &Path,
+    out: &mut impl Write,
+) -> Result<(), BoxError> {
+    let recording = Reader::open(recording)?;
+    let mut engine = match recording.session {
+        Some(session) => Engine::real(settings, strategy, session),
+        None => Engine::new(settings, strategy),
+    };
+    let mut notes = Vec::new();
+    for input in recording {
+        match input? {
+            Input::Event(event, now) => engine.on(&event, now, &mut notes),
+            Input::Receipt(receipt, now) => engine.receipt(&receipt, now, &mut notes),
+            Input::Stop(now) => engine.stop(now, &mut notes),
+        }
+        for note in notes.drain(..) {
+            writeln!(out, "{}", serde_json::to_string(&note)?)?;
+        }
+    }
+    Ok(())
 }
 
 fn read<T: DeserializeOwned>(path: &str) -> Result<T, String> {
@@ -106,6 +125,89 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::engine::book::Book;
+    use crate::engine::event::{Coin, Event, Place, Receipt, Session};
+    use crate::engine::strategy::{Exit, Order};
+    use crate::key::Key;
+    use crate::recording::Writer;
+
+    struct BuyEvery;
+
+    impl Strategy for BuyEvery {
+        fn on_event(&mut self, event: &Event, _: &Book, orders: &mut Vec<Order>) {
+            if let Event::Created(coin) = event {
+                orders.push(Order::Buy { mint: coin.mint, lamports: 100_000_000, exit: Exit::default() });
+            }
+        }
+    }
+
+    #[test]
+    fn the_replay_of_a_real_session_repeats_its_log() {
+        let settings = || engine::Settings {
+            slippage_bps: 1000,
+            tx_cost_lamports: 1000,
+            delay_slots: 1,
+            delay_txs: 0,
+            max_lag_ms: 1000.0,
+            max_buy_lamports: 100_000_000,
+            max_positions: 1,
+            daily_loss_lamports: 1_000_000_000,
+            idle_ms: 60_000.0,
+            sell_attempts: 2,
+        };
+        let mint = |slot| Key([slot as u8; 32]);
+        let created = |slot| {
+            let time = slot as f64;
+            let coin = Coin { mint: mint(slot), creator: Key([8; 32]), place: Place { slot, tx: 0 }, time };
+            Input::Event(Event::Created(coin), time)
+        };
+        let filled = |lamports, time| {
+            let receipt = Receipt::Filled { mint: mint(3), tokens: 7, sol: lamports, lamports, cost: 5000, time };
+            Input::Receipt(receipt, time)
+        };
+        let inputs = [
+            created(1),
+            Input::Receipt(Receipt::Expired { mint: mint(1), time: 2.0 }, 2.0),
+            created(3),
+            created(4),
+            filled(100_000_000, 5.0),
+            Input::Stop(6.0),
+            filled(90_000_000, 7.0),
+        ];
+        let session = Session { wallet: Key([9; 32]), day: 0, result: -1 };
+        let path = std::env::temp_dir().join(format!("replay-{}.rec", std::process::id()));
+        let mut recording = Writer::create(&path).unwrap();
+        recording.session(&session).unwrap();
+        let mut engine = Engine::real(settings(), BuyEvery, session);
+        let mut notes = Vec::new();
+        for input in &inputs {
+            match input {
+                Input::Event(event, now) => {
+                    recording.write(event, *now).unwrap();
+                    engine.on(event, *now, &mut notes);
+                }
+                Input::Receipt(receipt, now) => {
+                    recording.receipt(receipt, *now).unwrap();
+                    engine.receipt(receipt, *now, &mut notes);
+                }
+                Input::Stop(now) => {
+                    recording.stop(*now).unwrap();
+                    engine.stop(*now, &mut notes);
+                }
+            }
+        }
+        recording.finish().unwrap();
+
+        let mut out = Vec::new();
+        replay(settings(), BuyEvery, &path, &mut out).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let log: String = notes.iter().map(|note| serde_json::to_string(note).unwrap() + "\n").collect();
+        assert_eq!(String::from_utf8(out).unwrap(), log);
+        assert!(matches!(
+            notes[..],
+            [Event::Rejected { .. }, Event::Rejected { .. }, Event::Opened(_), Event::Closed { .. }]
+        ));
+    }
 
     fn cases_of(grid: Value) -> Result<Vec<(String, Value)>, String> {
         let settings = json!({ "run": { "delay": 1 }, "strategy": { "buyers": 2, "age": 1, "exit": { "age": null } } });
