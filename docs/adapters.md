@@ -1,6 +1,6 @@
 # Data adapters
 
-The engine and backtester share the `.rec` format. Live sessions write it automatically. To use external data, write a standalone adapter that converts the source to `.rec`.
+The engine and backtester share the `.rec` format. `live` and `trade` write it automatically. To use external data, write a standalone adapter that converts the source to `.rec`.
 
 ## Package layout
 
@@ -9,7 +9,7 @@ Create a separate package in `adapters/<name>`. In its `Cargo.toml`, include an 
 Use `pumpix::recording::Writer` to write the recording.
 
 - `create` returns an error if the file already exists.
-- `write` takes an event and `now`, the Unix timestamp in milliseconds the engine receives with it. Write only `Created`, `Trade`, `Tick`, and `Gap`. The engine generates all other events.
+- `write` takes an event and `now`, the Unix timestamp in milliseconds the engine receives with it. Write only `Created`, `Trade`, `Tick`, and `Gap`. The engine generates all other events. The `session`, `receipt`, and `stop` methods are for `trade` only.
 - Call `finish` at the end to surface any errors from the final write.
 
 ## Recording requirements

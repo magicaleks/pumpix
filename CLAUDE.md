@@ -8,6 +8,7 @@ Read `docs/strategies.md` before working on a strategy. Use `src/bin/crowd.rs` a
 
 - Check all targets with `cargo check --offline --all-targets`.
 - Run all tests with `cargo test --offline` or one test with `cargo test --offline <name>`.
+- Run `trade` only when the user asks for it. It spends real SOL and sells the tokens on the wallet.
 - Use `replay` to detect hidden clock reads, randomness, and iteration order dependencies. See “Replay” in `docs/strategies.md`.
 
 ## Code map
@@ -15,6 +16,11 @@ Read `docs/strategies.md` before working on a strategy. Use `src/bin/crowd.rs` a
 - `src/engine/strategy.rs`: `Strategy`, `Order`, `Exit`
 - `src/engine/event.rs` defines events, `Position`, and reasons for exits and rejections.
 - `src/engine/book.rs` exposes coin and position data to strategies.
+- `src/engine/mod.rs` turns events into orders and enforces limits. `src/engine/paper.rs` simulates their execution.
+- `src/run.rs` feeds the engine and records its input. `src/cli.rs` parses commands.
+- `src/feed.rs` streams pump.fun events and the wallet's own transactions.
+- `src/trade.rs` signs real orders, retries sales, and turns outcomes into a `Receipt`. `src/desk.rs` connects it to the RPC node (`src/rpc.rs`) and the slot leaders (`src/tpu.rs`).
+- `src/pump/instructions.rs` builds pump.fun instructions. `tests/mainnet.rs` simulates them on a node.
 - `src/pump/curve.rs` computes prices, remaining tokens, and buy and sell amounts including fees. Never reimplement curve formulas in a strategy.
 
 ## Strategy rules
@@ -31,6 +37,12 @@ These rules apply throughout the strategy.
 - Remove coin state on `Event::Dropped` to prevent unbounded memory growth.
 - Leave `stop`, `take`, `trailing`, and `timeout_ms` to the engine. Use `Order::Sell` for other exit conditions.
 - Send notifications from the strategy. The engine sends none.
+
+## Real trading rules
+
+- Keep `src/engine` and `src/trade.rs` free of clock reads and I/O. Pass the time in.
+- Record every input before the engine takes it, or `replay` will not match the log.
+- Never print `WALLET_KEY` or `RPC_URL`, including in errors.
 
 ## Data adapters
 

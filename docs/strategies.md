@@ -8,13 +8,13 @@ Read the [strategy rules](../CLAUDE.md#strategy-rules) before implementing `on_e
 
 For each incoming event, the engine performs these steps in order.
 
-1. Settle orders due for execution. The strategy receives their results (`Opened`, `Closed`, `Abandoned`, `Rejected`) before the incoming event.
+1. On paper, settle orders due for execution. The strategy receives their results (`Opened`, `Closed`, `Abandoned`, `Rejected`) before the incoming event.
 2. Update coin reserves and open positions in `Book`.
 3. Check exit rules and submit sell orders.
 4. Call `on_event`. The current event is already reflected in `book`.
 5. Process the strategy’s orders. If a buy fails validation, the strategy receives `Rejected` immediately.
 
-The configured execution delay separates `Order::Buy` from `Opened`. Other trades can move the price in the meantime.
+Other trades can move the price between `Order::Buy` and `Opened`. On paper, the configured execution delay separates them. In `trade`, results arrive between feed events, whenever the outcome of a transaction is known. See [Paper and real trading](#paper-and-real-trading).
 
 ## Events
 
@@ -26,7 +26,7 @@ The configured execution delay separates `Order::Buy` from `Opened`. Other trade
 | `Gap` | The feed disconnects or resumes with missing trades | Reset cross-coin statistics and decide whether to keep positions |
 | `Opened` | A buy fills | Send a notification |
 | `Closed` | A position sells | Notify and record `pnl` |
-| `Abandoned` | A sale fails and the wallet retains the tokens | Notify and record `pnl` |
+| `Abandoned` | The engine gives up a position it cannot sell | Notify and record `pnl` |
 | `Rejected` | A buy fails for the reason in `reject` | Clear any pending buy flag |
 | `Dropped` | The engine stops tracking the coin and sending events for it | Remove its state |
 
@@ -34,12 +34,12 @@ See `src/engine/event.rs` for field definitions. Keep these details in mind.
 
 - The strategy only receives trades for coins whose creation the engine observed.
 - A buy in the creation transaction arrives as a separate `Trade` with the same `place`. It counts toward the buyer threshold.
-- `Trade::reserves` describes the curve after the trade. Use `reserves.price()` for the price and `reserves.real_token()` for the remaining tokens. Reserves include the simulated purchase while the position is open.
+- `Trade::reserves` describes the curve after the trade. Use `reserves.price()` for the price and `reserves.real_token()` for the remaining tokens. On paper, they include the simulated purchase while the position is open.
 - `place` locates the transaction on-chain. `time` records when the engine received it. Both can move slightly backward when trades arrive out of order. Use `time` for time windows and `place` for distances between transactions.
 
 ## Orders
 
-**`Order::Buy`** requests the tokens that `lamports` would buy at the current price. The price can rise within `slippage_bps` before execution, so `Position::cost` can exceed `lamports`. A larger increase triggers `Rejected` with reason `Slippage` and the transaction fee in `cost`. A feed interruption cancels pending buys with reason `Gap`. Other rejections arrive immediately. Only `Slippage` incurs a fee.
+**`Order::Buy`** requests the tokens that `lamports` would buy at the current price. The price can rise within `slippage_bps` before execution, so `Position::cost` can exceed `lamports`. A larger increase triggers `Rejected` with reason `Slippage` and the transaction fee in `cost`. A buy that could complete the curve within this limit is rejected with reason `Size`. On paper, a feed interruption cancels pending buys with reason `Gap`. In `trade`, a buy that never lands is rejected with reason `Expired`. Other rejections arrive immediately. Only `Slippage` incurs a fee.
 
 **`Order::Sell`** sells the entire position. It silently does nothing if there is no position or a sale is already pending. Wait for `Opened` before trying to sell.
 
@@ -50,7 +50,7 @@ Each coin can have one position. After `Closed`, you can buy it again. Track pre
 Each buy carries an `Exit`. Include all four settings and use `null` (`None`) to disable a rule. Express percentages as fractions, e.g. `0.2` for 20%. The engine checks `stop`, `trailing`, and `take` on each trade in the coin. It also checks `timeout_ms` on ticks. If several rules fire together, priority goes to `stop`, then `trailing`, `take`, and finally `timeout_ms`.
 
 - Rules determine when to submit a sale. Execution delays can lead to a worse fill price.
-- The engine compares the curve price with the average entry price excluding fees. The purchase itself raises the curve price, so a tight `take` can trigger immediately and close at a loss.
+- The engine compares the curve price with the average entry price excluding fees. The purchase itself raises the curve price, so a tight `take` can trigger on the next trade and close at a loss.
 - With all rules disabled, only `Order::Sell` can close the position.
 
 Use `Order::Sell` for custom exits. This example sells when the coin’s creator sells.
@@ -88,6 +88,29 @@ impl Strategy for CreatorExit {
 }
 ```
 
+## Paper and real trading
+
+The same strategy runs in `live` and `trade`. These differences can affect its logic.
+
+| Situation | `live` and `backtest` | `trade` |
+|---|---|---|
+| Buy in flight during a `Gap` | `Rejected` with reason `Gap` | Stays in flight and can still open |
+| Buy that never lands | Does not happen | `Rejected` with reason `Expired` and no cost, about a minute later, or at once if the engine has no recent blockhash to sign with |
+| `Order::Sell` or `timeout_ms` after a `Gap` | The sale waits until the coin trades again | The sale is sent at once |
+| No trades of a held coin for `idle_ms` after a `Gap` | `Abandoned` | Sold with reason `Timeout` |
+| Curve completed by others while you hold the coin | `Abandoned` after `sell_attempts` failed sales | `Abandoned` at once, unless a sale is already in flight |
+| Block with the buy dropped by the network after `Opened` | Does not happen | `Abandoned` with only fees in `pnl` and no tokens on the wallet |
+| Shutdown | Positions stay unsold | Positions close with reason `Stopped`, and new buys are rejected with reason `Stopped` |
+
+Keep these details of `trade` in mind.
+
+- `Opened` arrives as soon as the buy appears in a block. `Closed`, `Slippage`, and `Expired` wait until the outcome is final. Until then, the position or pending buy counts toward `max_positions`.
+- `Slippage` covers every buy that failed on-chain. A failure for another reason than the price limit or a completed curve also ends the session.
+- The strategy never receives its own trades as `Trade`. They still move the reserves in `book`, and `Trade::reserves` comes from the chain unchanged.
+- `Position::cost` includes the deposit for the token account. The sale returns it. If an earlier attempt to sell failed on-chain, `pnl` lacks the deposit, and the next start of `trade` returns it to the wallet.
+
+In the slot where a coin is created, pump.fun charges everyone but its creator an extra 1% on each trade. The paper engine adds this to buys and sales that land in that slot.
+
 ## State
 
 Store per-coin state in a `HashMap<Key, _>`. Insert on `Created` and remove on `Dropped`. The engine drops a coin after prolonged inactivity, curve completion, a feed interruption, or position abandonment. It retains coins with open positions or pending buys.
@@ -96,15 +119,15 @@ Use `book.position(&mint)` and `book.positions()` instead of storing copies of o
 
 `Book` omits pending buys. Track them yourself or follow `crowd` and remove a coin from consideration when you submit the order.
 
-After a `Gap`, the engine blocks buys of coins created before the interruption and emits `Dropped` for them. Let that event handle cleanup. For an open position, `book.reserves` returns `None` and sales wait until the coin trades again. If the feed resumes but the coin goes without trades for longer than `idle_ms`, the engine emits `Abandoned`. Handle any state shared across coins, such as wallet statistics, separately.
+After a `Gap`, the engine blocks buys of coins created before the interruption and emits `Dropped` for them. Let that event handle cleanup. For an open position, `book.reserves` returns `None` until the coin trades again. Handle any state shared across coins, such as wallet statistics, separately.
 
 ## Settings
 
-The settings file has two sections. The engine reads `run`. See [engine settings](../README.md#engine-settings) for limits and delays. The strategy reads `strategy` into its `Params` structure, which holds thresholds, buy size, and `Exit`. Put every parameter you plan to tune in this section instead of hardcoding it.
+The settings file has two sections. The engine reads `run`. See [engine settings](../README.md#engine-settings) for limits and delays and [real trading](../README.md#real-trading) for priority fees. The strategy reads `strategy` into its `Params` structure, which holds thresholds, buy size, and `Exit`. Put every parameter you plan to tune in this section instead of hardcoding it.
 
 Add `#[serde(deny_unknown_fields)]` to `Params` so a misspelled field stops startup instead of going unnoticed.
 
-## From idea to live feed
+## From idea to real trading
 
 1. Define the entry condition using event fields. The strategy can only use information available in those events.
 2. Copy `src/bin/crowd.rs` to `src/bin/<name>.rs`. Cargo builds a binary with that name. Replace `Params`, the strategy state, and `on_event`.
@@ -113,6 +136,7 @@ Add `#[serde(deny_unknown_fields)]` to `Params` so a misspelled field stops star
 5. Backtest the strategy.
 6. Run it on the live feed using the [quick start](../README.md#quick-start) and compare results with the backtest.
 7. Replay that session with `replay`.
+8. Read [Real trading](../README.md#real-trading), then run `trade` with a small buy size and low limits.
 
 ## Backtesting
 
@@ -132,6 +156,8 @@ The engine selects the highest PnL after excluding the largest winning trade. It
 
 The `halted` column counts days cut short by `daily_loss_lamports`. Avoid comparing combinations that stopped trading at different times. For parameter selection, raise this limit in a separate settings file.
 
+A recording of a `trade` session works too, but the backtester takes only its market events. Your real trades look like those of another wallet. The strategy sees them, can count that wallet as a buyer, and trades at prices they already moved. Prefer recordings of `live` sessions for choosing parameters.
+
 Live paper trading and backtesting both assume that other participants trade as if your purchase never happened. The larger your purchase relative to the curve, the less reliable this assumption becomes.
 
 ## Replay
@@ -141,6 +167,8 @@ cargo run --release --bin <name> -- replay configs/<name>.json <file.rec>
 ```
 
 `replay` processes one recording and prints the events that a live session writes to `.jsonl`. With the same settings, the output should match the original log byte for byte. Killing the process can truncate the end. Any other difference suggests a dependency on clock reads, randomness, or `HashMap` iteration order.
+
+This works for `trade` sessions as well. Their recordings hold the outcome of every order, so `replay` needs no keys and sends nothing.
 
 To calculate the result from `.jsonl`, sum `pnl` for `closed` and `abandoned`, then subtract `cost` for `rejected`.
 

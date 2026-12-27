@@ -4,7 +4,7 @@
     "dir": "storage/crowd",
     "engine": {
       "slippage_bps": 1500,
-      "tx_cost_lamports": 2005000,
+      "tx_cost_lamports": 205000,
       "delay_slots": 0,
       "delay_txs": 150,
       "max_lag_ms": 200,
@@ -13,7 +13,8 @@
       "daily_loss_lamports": 1000000000,
       "idle_ms": 600000,
       "sell_attempts": 5
-    }
+    },
+    "trade": { "fee_lamports": 200000, "max_fee_lamports": 1600000 }
   },
   "strategy": {
     "buyers": 30,
