@@ -27,12 +27,13 @@ const SCHEDULE_SLOTS: u64 = 5000;
 /// Well within the time that `SCHEDULE_SLOTS` take.
 const REFRESH: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(10);
-const WARM: Duration = Duration::from_secs(2);
+/// Validators take at most eight new connections a minute from one address.
+const WARM: Duration = Duration::from_secs(8);
 /// For a leader to take a transaction.
 const WAIT: Duration = Duration::from_secs(2);
 /// Ends a handshake or a connection.
 const SILENCE: Duration = Duration::from_secs(3);
-/// Some validators drop a connection after two silent seconds.
+/// Often enough that `SILENCE` means a dead connection.
 const KEEP_ALIVE: Duration = Duration::from_secs(1);
 
 /// TPUs of the leaders of the slots from `first` on, `None` for a leader that gives none.

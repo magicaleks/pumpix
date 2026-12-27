@@ -66,7 +66,7 @@ impl Paper {
 
     /// Lands what is due by `place` and moves the reserves in `book` by it. A transaction on a
     /// coin with unknown reserves waits for them.
-    pub fn settle(&mut self, place: Place, time: f64, book: &mut Book) -> Vec<Receipt> {
+    pub fn settle(&mut self, place: Place, book: &mut Book) -> Vec<Receipt> {
         let Self { sent, last, wallet, tx_cost: cost, .. } = self;
         let cost = *cost;
         for Sent { landing, .. } in sent.iter_mut() {
@@ -92,7 +92,7 @@ impl Paper {
                     Tx::Sell { .. } if reserves.real_token() == 0 => None,
                     Tx::Sell { tokens, .. } => Some(curve::sell(tokens, *reserves, block0)),
                 };
-                let Some(fill) = fill else { return Receipt::Failed { mint, cost, time } };
+                let Some(fill) = fill else { return Receipt::Failed { mint, cost } };
                 match tx {
                     Tx::Buy { .. } => {
                         reserves.virtual_token -= fill.tokens;
@@ -107,7 +107,7 @@ impl Paper {
                     }
                 }
                 let Fill { tokens, body, lamports } = fill;
-                Receipt::Filled { mint, tokens, sol: body, lamports, cost, time }
+                Receipt::Filled { mint, tokens, sol: body, lamports, cost }
             })
             .collect()
     }

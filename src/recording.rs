@@ -27,9 +27,9 @@ fn size(tag: u8) -> io::Result<usize> {
         CREATED => Ok(92),
         TRADE => Ok(125),
         TICK | GAP => Ok(16),
-        FILLED => Ok(80),
-        FAILED | REVERTED => Ok(56),
-        EXPIRED => Ok(48),
+        FILLED => Ok(72),
+        FAILED | REVERTED => Ok(48),
+        EXPIRED => Ok(40),
         STOP => Ok(8),
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown record {tag}"))),
     }
@@ -102,17 +102,14 @@ impl Writer {
     }
 
     pub fn receipt(&mut self, receipt: &Receipt, now: f64) -> io::Result<()> {
-        let (tag, mint, time, amounts) = match *receipt {
-            Receipt::Filled { mint, tokens, sol, lamports, cost, time } => {
-                (FILLED, mint, time, vec![tokens, sol, lamports, cost])
-            }
-            Receipt::Failed { mint, cost, time } => (FAILED, mint, time, vec![cost]),
-            Receipt::Expired { mint, time } => (EXPIRED, mint, time, vec![]),
-            Receipt::Reverted { mint, cost, time } => (REVERTED, mint, time, vec![cost]),
+        let (tag, mint, amounts) = match *receipt {
+            Receipt::Filled { mint, tokens, sol, lamports, cost } => (FILLED, mint, vec![tokens, sol, lamports, cost]),
+            Receipt::Failed { mint, cost } => (FAILED, mint, vec![cost]),
+            Receipt::Expired { mint } => (EXPIRED, mint, vec![]),
+            Receipt::Reverted { mint, cost } => (REVERTED, mint, vec![cost]),
         };
         self.0.write_all(&[tag])?;
         self.0.write_all(&now.to_le_bytes())?;
-        self.0.write_all(&time.to_le_bytes())?;
         self.0.write_all(&mint.0)?;
         amounts.iter().try_for_each(|amount| self.0.write_all(&amount.to_le_bytes()))
     }
@@ -177,6 +174,16 @@ impl Reader {
         if tag[0] == STOP {
             return Ok(Input::Stop(now));
         }
+        if matches!(tag[0], FILLED | FAILED | EXPIRED | REVERTED) {
+            let mint = Key(c.take()?);
+            let receipt = match tag[0] {
+                FILLED => Receipt::Filled { mint, tokens: c.u64()?, sol: c.u64()?, lamports: c.u64()?, cost: c.u64()? },
+                FAILED => Receipt::Failed { mint, cost: c.u64()? },
+                EXPIRED => Receipt::Expired { mint },
+                _ => Receipt::Reverted { mint, cost: c.u64()? },
+            };
+            return Ok(Input::Receipt(receipt, now));
+        }
         let time = c.f64()?;
         let event = match tag[0] {
             CREATED => {
@@ -197,20 +204,7 @@ impl Reader {
                 })
             }
             TICK => Event::Tick { time },
-            GAP => Event::Gap { time },
-            receipt => {
-                let mint = Key(c.take()?);
-                let receipt = match receipt {
-                    FILLED => {
-                        let (tokens, sol, lamports, cost) = (c.u64()?, c.u64()?, c.u64()?, c.u64()?);
-                        Receipt::Filled { mint, tokens, sol, lamports, cost, time }
-                    }
-                    FAILED => Receipt::Failed { mint, cost: c.u64()?, time },
-                    EXPIRED => Receipt::Expired { mint, time },
-                    _ => Receipt::Reverted { mint, cost: c.u64()?, time },
-                };
-                return Ok(Input::Receipt(receipt, now));
-            }
+            _ => Event::Gap { time },
         };
         Ok(Input::Event(event, now))
     }
@@ -272,10 +266,10 @@ mod tests {
         let session = Session { wallet: Key([1; 32]), day: 2, result: -3 };
         let mint = Key([4; 32]);
         let receipts = [
-            (Receipt::Filled { mint, tokens: 5, sol: 6, lamports: 7, cost: 8, time: 0.1 }, 0.2),
-            (Receipt::Failed { mint, cost: 9, time: 0.3 }, 0.4),
-            (Receipt::Expired { mint, time: 0.5 }, 0.6),
-            (Receipt::Reverted { mint, cost: 10, time: 0.7 }, 0.8),
+            (Receipt::Filled { mint, tokens: 5, sol: 6, lamports: 7, cost: 8 }, 0.2),
+            (Receipt::Failed { mint, cost: 9 }, 0.4),
+            (Receipt::Expired { mint }, 0.6),
+            (Receipt::Reverted { mint, cost: 10 }, 0.8),
         ];
         let path = std::env::temp_dir().join(format!("session-{}.rec", std::process::id()));
         let mut writer = Writer::create(&path).unwrap();

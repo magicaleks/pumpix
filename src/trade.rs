@@ -14,14 +14,21 @@ use crate::pump::instructions::{trade, BUY_UNITS, LOADED, SELL_UNITS};
 use crate::rpc::{Blockhash, Confirmation, EpochInfo, Statuses};
 use crate::solana::{close_ata, compute_budget, create_ata, sign, Instruction, Keypair, Signature};
 
-/// Nothing is signed with an older blockhash: the node must be there to tell the outcome.
-const FRESH_MS: f64 = 10_000.0;
+/// A buy is not signed with an older blockhash: the node must be there to tell the outcome.
+const BUY_FRESH_MS: f64 = 10_000.0;
+/// The same for a sale. A blockhash lives for 150 blocks, 30 s when a slot takes 200 ms.
+const SALE_FRESH_MS: f64 = 25_000.0;
 /// Twice the time in which a transaction lands or its blockhash expires.
 const UNDECIDED_MS: f64 = 120_000.0;
+/// How long the feed may take to show a sale.
+const UNSEEN_MS: f64 = 1600.0;
+/// The same for the RPC node, which tells only of confirmed transactions.
+const UNCONFIRMED_MS: f64 = 5000.0;
 
 const COMPLETE: Option<u32> = Some(6005);
-/// Errors a buy may well meet: the price past the limit, a complete curve, too few tokens left.
-const USUAL: [Option<u32>; 3] = [Some(6002), COMPLETE, Some(6021)];
+/// Errors a buy may well meet: the price past the limit, a complete curve. Too few tokens left is
+/// not one: the last buy of a curve goes on to the pool.
+const USUAL: [Option<u32>; 2] = [Some(6002), COMPLETE];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +80,8 @@ struct Buy {
 struct Sale {
     mint: Key,
     tokens: u64,
+    /// Unix ms.
+    ordered: f64,
     attempts: Vec<Attempt>,
     /// The buy of these tokens is not on the chain.
     reverted: bool,
@@ -108,8 +117,8 @@ pub struct Trader {
     sell_attempts: usize,
     pub wallet: Keypair,
     pub buyback_wallet: Key,
-    /// Time after which a sale not seen in a block is signed anew.
-    pub resend_ms: f64,
+    /// Whether the feed shows the transactions of the wallet.
+    pub watched: bool,
     blockhash: Blockhash,
     /// When `blockhash` was asked for, Unix ms.
     asked: f64,
@@ -117,6 +126,8 @@ pub struct Trader {
     programs: HashMap<Key, Key>,
     /// Transactions signed so far.
     signed: u32,
+    /// When `settle` was last called, Unix ms.
+    settled: f64,
     /// Coins whose buy was not sent.
     unsent: Vec<Key>,
     buys: Vec<Buy>,
@@ -129,7 +140,6 @@ impl Trader {
         sell_attempts: u32,
         wallet: Keypair,
         buyback_wallet: Key,
-        resend_ms: f64,
         blockhash: Blockhash,
         asked: f64,
     ) -> Self {
@@ -138,11 +148,12 @@ impl Trader {
             sell_attempts: sell_attempts as usize,
             wallet,
             buyback_wallet,
-            resend_ms,
+            watched: false,
             blockhash,
             asked,
             programs: HashMap::new(),
             signed: 0,
+            settled: 0.0,
             unsent: Vec::new(),
             buys: Vec::new(),
             sales: Vec::new(),
@@ -208,15 +219,12 @@ impl Trader {
         unknown
     }
 
-    /// Receipts for what has been learned since the last call, and why to stop trading, if there
-    /// is a reason. Fails when a transaction stays undecided for too long.
-    pub fn settle(&mut self, now: f64) -> Result<(Vec<Receipt>, Option<String>), BoxError> {
-        if let Some(attempt) = self.unsettled().find(|a| now - a.sent > UNDECIDED_MS) {
-            return Err(format!("no outcome of {} in two minutes", name(&attempt.signature)).into());
-        }
+    /// Receipts for what has been learned since the last call, and new reasons to stop trading.
+    pub fn settle(&mut self, now: f64) -> Result<(Vec<Receipt>, Vec<String>), BoxError> {
+        let before = std::mem::replace(&mut self.settled, now);
         let Self { sell_attempts, unsent, buys, sales, .. } = self;
-        let mut receipts: Vec<_> = unsent.drain(..).map(|mint| Receipt::Expired { mint, time: now }).collect();
-        let mut fault = None;
+        let mut receipts: Vec<_> = unsent.drain(..).map(|mint| Receipt::Expired { mint }).collect();
+        let mut faults = Vec::new();
         for Buy { mint, attempt, filled } in buys.iter_mut() {
             let mint = *mint;
             match &attempt.fate {
@@ -224,7 +232,7 @@ impl Trader {
                     if !*filled {
                         *filled = true;
                         let paid = -landed.change - landed.fee as i64;
-                        receipts.push(fill(mint, landed, paid, landed.fee, now)?);
+                        receipts.push(fill(mint, landed, paid, landed.fee)?);
                     }
                 }
                 Fate::Sent | Fate::Landed(_) => {}
@@ -232,14 +240,14 @@ impl Trader {
                     let cost = landed.as_ref().map_or(0, |l| l.fee);
                     receipts.push(if *filled {
                         sales.iter_mut().filter(|s| s.mint == mint).for_each(|s| s.reverted = true);
-                        Receipt::Reverted { mint, cost, time: now }
+                        Receipt::Reverted { mint, cost }
                     } else if landed.is_some() {
-                        Receipt::Failed { mint, cost, time: now }
+                        Receipt::Failed { mint, cost }
                     } else {
-                        Receipt::Expired { mint, time: now }
+                        Receipt::Expired { mint }
                     });
                     if landed.as_ref().is_some_and(|l| l.result.is_err_and(|code| !USUAL.contains(&code))) {
-                        fault = Some(format!("the buy of {mint} failed unusually: {}", name(&attempt.signature)));
+                        faults.push(format!("the buy of {mint} failed unusually: {}", name(&attempt.signature)));
                     }
                 }
             }
@@ -256,24 +264,34 @@ impl Trader {
             let cost = sale.attempts.iter().filter_map(Attempt::landed).map(|l| l.fee).sum();
             let standing = sale.standing(*sell_attempts);
             if let Standing::Sold(landed) = standing {
-                receipts.push(fill(mint, landed, landed.change + landed.fee as i64, cost, now)?);
+                receipts.push(fill(mint, landed, landed.change + landed.fee as i64, cost)?);
                 continue;
             }
             if let Standing::Failed = standing {
-                fault = Some(format!("{mint} is not sold: {sell_attempts} transactions failed"));
+                faults.push(format!("{mint} is not sold: {sell_attempts} transactions failed"));
             }
-            receipts.push(Receipt::Failed { mint, cost, time: now });
+            receipts.push(Receipt::Failed { mint, cost });
         }
-        Ok((receipts, fault))
+
+        // Each order gets here once.
+        let overdue = |since: f64| (before..now).contains(&(since + UNDECIDED_MS));
+        for buy in buys.iter().filter(|b| overdue(b.attempt.sent)) {
+            faults.push(format!("the buy of {} has no outcome in two minutes", buy.mint));
+        }
+        let unsold = |sale: &&Sale| !matches!(sale.standing(*sell_attempts), Standing::Sold(_));
+        for sale in sales.iter().filter(unsold).filter(|s| overdue(s.ordered)) {
+            faults.push(format!("the sale of {} has no outcome in two minutes", sale.mint));
+        }
+        Ok((receipts, faults))
     }
 
     /// Takes new orders and signs what is to be sent now: buys once, sales until one lands.
-    pub fn send(&mut self, orders: Vec<Tx>, now: f64) -> Result<Vec<Vec<u8>>, BoxError> {
-        let fresh = now - self.asked <= FRESH_MS;
+    pub fn send(&mut self, orders: Vec<Tx>, now: f64) -> Vec<Vec<u8>> {
+        let age = now - self.asked;
         let mut transactions = Vec::new();
         for order in orders {
             match order {
-                Tx::Buy { mint, .. } if !fresh => self.unsent.push(mint),
+                Tx::Buy { mint, .. } if age > BUY_FRESH_MS => self.unsent.push(mint),
                 Tx::Buy { mint, tokens, limit } => {
                     let (user, program) = (self.wallet.public, self.programs[&mint]);
                     let create = create_ata(user, program, mint);
@@ -283,18 +301,14 @@ impl Trader {
                     transactions.push(tx);
                 }
                 Tx::Sell { mint, tokens } => {
-                    self.sales.push(Sale { mint, tokens, attempts: Vec::new(), reverted: false });
+                    self.sales.push(Sale { mint, tokens, ordered: now, attempts: Vec::new(), reverted: false });
                 }
             }
         }
-        if !fresh {
-            return match self.sales.iter().find(|s| matches!(s.standing(self.sell_attempts), Standing::Selling)) {
-                Some(sale) if now - self.asked > UNDECIDED_MS => {
-                    Err(format!("{} is not sold: no blockhash in two minutes", sale.mint).into())
-                }
-                _ => Ok(transactions),
-            };
+        if age > SALE_FRESH_MS {
+            return transactions;
         }
+        let resend_ms = if self.watched { UNSEEN_MS } else { UNCONFIRMED_MS };
         let mut sales = std::mem::take(&mut self.sales);
         for sale in &mut sales {
             if !matches!(sale.standing(self.sell_attempts), Standing::Selling) {
@@ -303,13 +317,13 @@ impl Trader {
             let fee = match sale.attempts.last() {
                 None => self.settings.fee_lamports,
                 Some(failed) if failed.landed().is_some() => failed.fee,
-                Some(lost) if now - lost.sent >= self.resend_ms => (lost.fee * 2).min(self.settings.max_fee_lamports),
+                Some(lost) if now - lost.sent >= resend_ms => (lost.fee * 2).min(self.settings.max_fee_lamports),
                 Some(_) => continue,
             };
             let (user, mint, program) = (self.wallet.public, sale.mint, self.programs[&sale.mint]);
             let mut instructions = vec![trade(false, user, mint, program, self.buyback_wallet, sale.tokens, 0)];
             // Anyone can send tokens to the account; closing it then fails the sale with it.
-            if sale.attempts.is_empty() {
+            if sale.attempts.iter().all(|a| a.landed().is_none()) {
                 instructions.push(close_ata(user, program, mint));
             }
             let (attempt, tx) = self.sign(SELL_UNITS, fee, &instructions, now);
@@ -317,7 +331,7 @@ impl Trader {
             transactions.push(tx);
         }
         self.sales = sales;
-        Ok(transactions)
+        transactions
     }
 
     fn sign(&mut self, units: u32, fee: u64, instructions: &[Instruction], now: f64) -> (Attempt, Vec<u8>) {
@@ -335,12 +349,12 @@ fn name(signature: &Signature) -> String {
     bs58::encode(signature).into_string()
 }
 
-fn fill(mint: Key, landed: &Landed, lamports: i64, cost: u64, time: f64) -> Result<Receipt, BoxError> {
+fn fill(mint: Key, landed: &Landed, lamports: i64, cost: u64) -> Result<Receipt, BoxError> {
     let signature = || name(&landed.signature);
     let trade = landed.trades.iter().find(|t| t.mint == mint);
     let trade = trade.ok_or_else(|| format!("no trade of {mint} in {}", signature()))?;
     let lamports = u64::try_from(lamports).map_err(|_| format!("{lamports} lamports for {mint} in {}", signature()))?;
-    Ok(Receipt::Filled { mint, tokens: trade.tokens, sol: trade.sol, lamports, cost, time })
+    Ok(Receipt::Filled { mint, tokens: trade.tokens, sol: trade.sol, lamports, cost })
 }
 
 #[cfg(test)]
@@ -363,14 +377,15 @@ mod tests {
     fn trader() -> Trader {
         let settings = Settings { fee_lamports: 1000, max_fee_lamports: 3000 };
         let blockhash = Blockhash { hash: [0; 32], last_valid_block_height: HEIGHT };
-        let mut trader = Trader::new(settings, 3, keypair(), BUYBACK, 1600.0, blockhash, 0.0);
+        let mut trader = Trader::new(settings, 3, keypair(), BUYBACK, blockhash, 0.0);
+        trader.watched = true;
         trader.created(MINT, TOKEN_2022);
         trader
     }
 
     /// The transactions sent for `orders` at `now`.
     fn send(trader: &mut Trader, orders: &[Tx], now: f64) -> Vec<Vec<u8>> {
-        trader.send(orders.to_vec(), now).unwrap()
+        trader.send(orders.to_vec(), now)
     }
 
     /// The signature of the only transaction sent.
@@ -425,26 +440,26 @@ mod tests {
         trader.check(&EpochInfo { absolute_slot: 500, block_height }, &signatures, &statuses)
     }
 
-    /// Receipts at time 1 of a trader without a reason to stop.
+    /// Receipts of a trader without a reason to stop.
     fn settle(trader: &mut Trader) -> Vec<Receipt> {
-        let (receipts, fault) = trader.settle(1.0).unwrap();
-        assert_eq!(fault, None);
+        let (receipts, faults) = trader.settle(1.0).unwrap();
+        assert_eq!(faults, [""; 0]);
         receipts
     }
 
-    const FILLED: Receipt = Receipt::Filled { mint: MINT, tokens: 7, sol: 800, lamports: 880, cost: FEE, time: 1.0 };
-    const EXPIRED: Receipt = Receipt::Expired { mint: MINT, time: 1.0 };
+    const FILLED: Receipt = Receipt::Filled { mint: MINT, tokens: 7, sol: 800, lamports: 880, cost: FEE };
+    const EXPIRED: Receipt = Receipt::Expired { mint: MINT };
 
     fn sold(cost: u64) -> Receipt {
-        Receipt::Filled { mint: MINT, tokens: 7, sol: 800, lamports: 790, cost, time: 1.0 }
+        Receipt::Filled { mint: MINT, tokens: 7, sol: 800, lamports: 790, cost }
     }
 
     fn gone(cost: u64) -> Receipt {
-        Receipt::Failed { mint: MINT, cost, time: 1.0 }
+        Receipt::Failed { mint: MINT, cost }
     }
 
     fn reverted(cost: u64) -> Receipt {
-        Receipt::Reverted { mint: MINT, cost, time: 1.0 }
+        Receipt::Reverted { mint: MINT, cost }
     }
 
     #[test]
@@ -464,15 +479,15 @@ mod tests {
 
     #[test]
     fn a_failed_buy_is_told_only_when_confirmed() {
-        for (code, usual) in [(6002, true), (6005, true), (6021, true), (6057, false)] {
+        for (code, usual) in [(6002, true), (6005, true), (6021, false), (6057, false)] {
             let mut trader = trader();
             let buy = sent(&mut trader, &[BUY], 0.0);
             trader.landed(failed(buy, code), false);
             assert_eq!(settle(&mut trader), []);
             check(&mut trader, 100, 500, CONFIRMED);
-            let (receipts, fault) = trader.settle(1.0).unwrap();
+            let (receipts, faults) = trader.settle(1.0).unwrap();
             assert_eq!(receipts, [gone(FEE)]);
-            assert_eq!(fault.is_none(), usual, "{code}");
+            assert_eq!(faults.is_empty(), usual, "{code}");
             assert!(trader.idle());
         }
     }
@@ -540,9 +555,11 @@ mod tests {
         let mut trader = trader();
         assert_eq!(send(&mut trader, &[SELL], 0.0), [sale(1, 1000, true)]);
         assert_eq!(send(&mut trader, &[], 1599.0), [[0; 0]; 0]);
-        assert_eq!(send(&mut trader, &[], 1600.0), [sale(2, 2000, false)]);
-        assert_eq!(send(&mut trader, &[], 3200.0), [sale(3, 3000, false)]);
-        assert_eq!(send(&mut trader, &[], 4800.0), [sale(4, 3000, false)]);
+        assert_eq!(send(&mut trader, &[], 1600.0), [sale(2, 2000, true)]);
+        assert_eq!(send(&mut trader, &[], 3200.0), [sale(3, 3000, true)]);
+        trader.watched = false;
+        assert_eq!(send(&mut trader, &[], 8199.0), [[0; 0]; 0]);
+        assert_eq!(send(&mut trader, &[], 8200.0), [sale(4, 3000, true)]);
     }
 
     #[test]
@@ -580,7 +597,7 @@ mod tests {
         assert_eq!(send(&mut trader, &[], 9000.0), [[0; 0]; 0]);
         check(&mut trader, HEIGHT + 1, 500, None);
         assert_eq!(settle(&mut trader), []);
-        assert_eq!(send(&mut trader, &[], 9000.0), [sale(2, 2000, false)]);
+        assert_eq!(send(&mut trader, &[], 9000.0), [sale(2, 2000, true)]);
     }
 
     #[test]
@@ -603,9 +620,9 @@ mod tests {
         }
         assert_eq!(send(&mut trader, &[], 9000.0), [[0; 0]; 0]);
         check(&mut trader, 100, 500, CONFIRMED);
-        let (receipts, fault) = trader.settle(1.0).unwrap();
+        let (receipts, faults) = trader.settle(1.0).unwrap();
         assert_eq!(receipts, [gone(3 * FEE)]);
-        assert!(fault.is_some());
+        assert_eq!(faults.len(), 1);
         assert!(trader.idle());
     }
 
@@ -643,18 +660,21 @@ mod tests {
     #[test]
     fn without_a_fresh_blockhash_a_buy_is_not_sent_and_a_sale_waits() {
         let mut trader = trader();
-        assert_eq!(send(&mut trader, &[BUY, SELL], 10_001.0), [[0; 0]; 0]);
+        assert_eq!(send(&mut trader, &[BUY, SELL], 25_001.0), [[0; 0]; 0]);
         assert_eq!(settle(&mut trader), [EXPIRED]);
-        assert!(trader.send(Vec::new(), 120_001.0).is_err());
-        trader.renew(Blockhash { hash: [0; 32], last_valid_block_height: HEIGHT }, 120_000.0);
-        assert_eq!(send(&mut trader, &[], 120_001.0), [sale(1, 1000, true)]);
+        trader.renew(Blockhash { hash: [0; 32], last_valid_block_height: HEIGHT }, 30_000.0);
+        assert_eq!(send(&mut trader, &[BUY], 40_001.0), [sale(1, 1000, true)]);
+        assert_eq!(settle(&mut trader), [EXPIRED]);
     }
 
     #[test]
-    fn a_transaction_without_an_outcome_is_an_error() {
-        let mut trader = trader();
-        sent(&mut trader, &[BUY], 0.0);
-        assert!(trader.settle(120_000.0).is_ok());
-        assert!(trader.settle(120_001.0).is_err());
+    fn an_order_without_an_outcome_stops_trading_once_and_is_still_waited_for() {
+        for order in [BUY, SELL] {
+            let mut trader = trader();
+            sent(&mut trader, &[order], 0.0);
+            let mut faults = |now| trader.settle(now).unwrap().1.len();
+            assert_eq!([119_999.0, 120_000.0, 120_001.0, 120_002.0].map(&mut faults), [0, 0, 1, 0]);
+            assert!(!trader.idle());
+        }
     }
 }

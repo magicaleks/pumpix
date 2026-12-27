@@ -37,7 +37,7 @@ pub fn main<P: DeserializeOwned, S: Strategy + Send>(build: impl Fn(P, Telegram)
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [command @ ("live" | "trade"), settings] => {
             let mut settings: Settings<P> = read(settings)?;
-            let env = |name: &str| std::env::var(name).map_err(|e| format!("{name}: {e}"));
+            let env = |name: &str| std::env::var(name).map_err(|_| format!("{name} is not set or not Unicode"));
             let real = if *command == "trade" {
                 let settings = settings.run.trade.take().ok_or("run.trade is not in the settings")?;
                 let wallet = Keypair::from_base58(&env("WALLET_KEY")?)?;
@@ -180,12 +180,12 @@ mod tests {
             Input::Event(Event::Created(coin), time)
         };
         let filled = |lamports, time| {
-            let receipt = Receipt::Filled { mint: mint(3), tokens: 7, sol: lamports, lamports, cost: 5000, time };
+            let receipt = Receipt::Filled { mint: mint(3), tokens: 7, sol: lamports, lamports, cost: 5000 };
             Input::Receipt(receipt, time)
         };
         let inputs = [
             created(1),
-            Input::Receipt(Receipt::Expired { mint: mint(1), time: 2.0 }, 2.0),
+            Input::Receipt(Receipt::Expired { mint: mint(1) }, 2.0),
             created(3),
             created(4),
             filled(100_000_000, 5.0),

@@ -88,10 +88,13 @@ pub enum Reject {
     Held,
     /// The event behind the order is too old.
     Late,
+    /// Nothing to buy for the money, more than `max_buy_lamports`, or so close to the end of the
+    /// curve that the buy could complete it within its price limit: pump would then sell the rest
+    /// from the pool to come, where the engine does not trade.
     Size,
     Positions,
     DailyLoss,
-    /// The transaction landed past the price limit or where the curve had too few tokens left.
+    /// The transaction failed on chain: past the price limit or on a curve complete by then.
     Slippage,
     /// On paper: the stream was interrupted before the buy landed.
     Gap,
@@ -153,7 +156,7 @@ pub struct Session {
 }
 
 /// What became of an order: one receipt each, except for `Reverted`. `cost` is what the network
-/// took, lamports, `time` is Unix ms.
+/// took, lamports.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Receipt {
     Filled {
@@ -164,23 +167,19 @@ pub enum Receipt {
         /// What the wallet paid or received, without `cost`.
         lamports: u64,
         cost: u64,
-        time: f64,
     },
     Failed {
         mint: Key,
         cost: u64,
-        time: f64,
     },
     /// Never landed and never will.
     Expired {
         mint: Key,
-        time: f64,
     },
     /// A filled buy is not on the chain: its block was dropped. A sale in flight gets its own
     /// receipt all the same.
     Reverted {
         mint: Key,
         cost: u64,
-        time: f64,
     },
 }

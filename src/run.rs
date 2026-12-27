@@ -88,8 +88,9 @@ impl<S: Strategy> Recorded<S> {
     }
 }
 
-/// Trades until the feed fails, on paper without `real`. For real also until a signal to stop or
-/// an unusual failure, and then until all is sold. `token` opens the gRPC endpoint.
+/// Trades on paper without `real` until the feed fails. For real a failed feed, an unusual
+/// failure or a signal stops trading, and the run goes on until all is sold. `token` opens the
+/// gRPC endpoint.
 pub async fn run<S: Strategy>(
     settings: Settings,
     token: String,
@@ -107,6 +108,7 @@ pub async fn run<S: Strategy>(
             let desk = Desk::open(settings, &engine, wallet, rpc).await?;
             let day = (now_ms() / DAY_MS) as u64;
             let session = Session { wallet: wallet_key, day, result: result_of(day, &dir)? };
+            desk.check_balance(&engine, session.result).await?;
             (Some(desk), Some(session), Some(lock))
         }
     };
@@ -127,12 +129,15 @@ pub async fn run<S: Strategy>(
 
     let (updates, mut feed) = unbounded_channel();
     let stream = tokio::spawn(feed::run(endpoint, token, session.map(|s| s.wallet), updates));
+    let mut stream = pin!(async { Ok::<(), BoxError>(stream.await??) });
+    let mut fed = true;
     let mut signal = pin!(stop_signal());
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut stopped = false;
-    let mut fault = None;
+    let mut fault: Option<BoxError> = None;
     loop {
+        let mut faults: Vec<BoxError> = Vec::new();
         let mut event = None;
         let mut stop = false;
         tokio::select! {
@@ -148,29 +153,41 @@ pub async fn run<S: Strategy>(
                     None => pending().await,
                 }
             } => result?,
-            update = feed.recv() => {
-                let Some(update) = update else { break };
-                if let Some(desk) = &mut desk {
-                    desk.see(&update);
+            update = feed.recv(), if fed => match update {
+                Some(update) => {
+                    if let Some(desk) = &mut desk {
+                        desk.see(&update);
+                    }
+                    event = match update {
+                        Update::Logged(Logged::Created { coin, .. }) => Some(Event::Created(coin)),
+                        Update::Logged(Logged::Trade(trade)) => Some(Event::Trade(trade)),
+                        Update::Gap { time } => Some(Event::Gap { time }),
+                        Update::Landed(_) => None,
+                    };
                 }
-                event = match update {
-                    Update::Logged(Logged::Created { coin, .. }) => Some(Event::Created(coin)),
-                    Update::Logged(Logged::Trade(trade)) => Some(Event::Trade(trade)),
-                    Update::Gap { time } => Some(Event::Gap { time }),
-                    Update::Landed(_) => None,
-                };
-            }
+                None => {
+                    let failure = stream.as_mut().await.expect_err("the feed ends only by failing");
+                    let Some(desk) = &mut desk else {
+                        recorded.recording.finish()?;
+                        return Err(failure);
+                    };
+                    fed = false;
+                    desk.trader.watched = false;
+                    faults.push(failure);
+                }
+            },
         }
         let now = now_ms();
         if let Some(event) = event {
             recorded.take(Input::Event(event, now))?;
         }
         let Some(desk) = &mut desk else { continue };
-        let (receipts, failure) = desk.trader.settle(now)?;
+        let (receipts, failures) = desk.trader.settle(now)?;
+        faults.extend(failures.into_iter().map(BoxError::from));
         for receipt in receipts {
             recorded.take(Input::Receipt(receipt, now))?;
         }
-        if let Some(failure) = failure {
+        for failure in faults {
             eprintln!("[trade] {failure}");
             fault.get_or_insert(failure);
             stop = true;
@@ -180,15 +197,13 @@ pub async fn run<S: Strategy>(
             stopped = true;
             recorded.take(Input::Stop(now))?;
         }
-        desk.send(recorded.engine.orders(), now)?;
+        desk.send(recorded.engine.orders(), now);
         if stopped && recorded.engine.idle() && desk.trader.idle() {
             break;
         }
     }
     recorded.recording.finish()?;
-    drop(feed);
-    stream.await??;
-    fault.map_or(Ok(()), |fault| Err(fault.into()))
+    fault.map_or(Ok(()), Err)
 }
 
 async fn stop_signal() -> io::Result<()> {

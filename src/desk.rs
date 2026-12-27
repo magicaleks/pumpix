@@ -19,10 +19,6 @@ use crate::solana::{ata, close_ata, compute_budget, sign, Keypair, Signature};
 use crate::tpu::Tpu;
 use crate::trade::{self, Trader};
 
-/// How long the feed may take to show a sale.
-const UNSEEN_MS: f64 = 1600.0;
-/// The same for the RPC node, which tells only of confirmed transactions.
-const UNCONFIRMED_MS: f64 = 5000.0;
 const BLOCKHASH_MS: f64 = 2000.0;
 const CHECK_MS: f64 = 500.0;
 /// The most signatures the node takes at once.
@@ -55,8 +51,7 @@ pub struct Desk {
 }
 
 impl Desk {
-    /// Sells what an earlier session left on the wallet and checks that the balance covers the
-    /// limits of the engine.
+    /// Sells what an earlier session left on the wallet.
     pub async fn open(
         settings: trade::Settings,
         engine: &engine::Settings,
@@ -83,48 +78,54 @@ impl Desk {
             served.serve(node).await;
             unreachable!("the TPU is served without end")
         });
-        let trader = Trader::new(settings, engine.sell_attempts, wallet, buyback, UNCONFIRMED_MS, blockhash, asked);
+        let trader = Trader::new(settings, engine.sell_attempts, wallet, buyback, blockhash, asked);
         let mut desk = Self { trader, rpc, tpu, tasks, renewed: asked, checked: 0.0 };
 
-        if let Some(fault) = desk.sell_leftovers().await? {
-            eprintln!("[trade] {fault}");
-        }
-        // Until then a transaction of the earlier session can still land.
-        loop {
+        desk.sell_leftovers(0).await?;
+        // Until then a transaction of the earlier session can still land. The pause lets other
+        // nodes behind the same URL reach the slot too.
+        let slot = loop {
             let epoch = desk.rpc.epoch_info().await?;
             desk.tpu.seen(epoch.absolute_slot);
-            if epoch.block_height > last_valid_block_height {
-                break;
-            }
             sleep(Duration::from_secs(1)).await;
+            if epoch.block_height > last_valid_block_height {
+                break epoch.absolute_slot;
+            }
+        };
+        if !desk.sell_leftovers(slot).await? {
+            return Err("tokens of an earlier session are not sold".into());
         }
-        if let Some(fault) = desk.sell_leftovers().await? {
-            return Err(fault.into());
-        }
-        if let Err(e) = desk.close_empty().await {
+        if let Err(e) = desk.close_empty(slot).await {
             eprintln!("[trade] empty token accounts: {e}");
         }
-        desk.trader.resend_ms = UNSEEN_MS;
+        desk.trader.watched = true;
+        Ok(desk)
+    }
 
+    /// Fails if the balance does not cover the limits of the engine. `result` is that of the day
+    /// so far, lamports.
+    pub async fn check_balance(&self, engine: &engine::Settings, result: i64) -> Result<(), BoxError> {
         let buy = engine.max_buy_lamports as u128 * (10_000 + engine.slippage_bps) as u128 / 10_000;
-        let position = buy + (RENT_LAMPORTS + max_fee_lamports) as u128;
-        let needed = engine.max_positions as u128 * position + engine.daily_loss_lamports as u128;
-        let balance = desk.rpc.balance(&desk.trader.wallet.public).await?;
+        let position = buy + (RENT_LAMPORTS + self.trader.settings.max_fee_lamports) as u128;
+        let loss = engine.daily_loss_lamports.saturating_sub(result.min(0).unsigned_abs());
+        let needed = engine.max_positions as u128 * position + loss as u128;
+        let balance = self.rpc.balance(&self.trader.wallet.public).await?;
         if (balance as u128) < needed {
             let [balance, needed] = [balance as f64, needed as f64].map(|lamports| lamports / 1e9);
             return Err(format!("the wallet has {balance:.4} SOL, the limits need {needed:.4} SOL").into());
         }
-        Ok(desk)
+        Ok(())
     }
 
-    /// Sells the tokens of coins still on their curve. Returns why one was not sold, if so.
-    async fn sell_leftovers(&mut self) -> Result<Option<String>, BoxError> {
+    /// Sells the tokens of coins still on their curve, by a node that has reached `min_slot`.
+    /// Returns whether all of them are sold.
+    async fn sell_leftovers(&mut self, min_slot: u64) -> Result<bool, BoxError> {
         let owner = self.trader.wallet.public;
         let asked = now_ms();
         let blockhash = self.rpc.latest_blockhash().await?;
         let mut orders = Vec::new();
-        let mut fault = None;
-        for TokenAccount { address, token_program, mint, tokens } in self.rpc.token_accounts(&owner).await? {
+        let mut sold = true;
+        for TokenAccount { address, token_program, mint, tokens } in self.rpc.token_accounts(&owner, min_slot).await? {
             if tokens == 0 {
                 continue;
             }
@@ -146,7 +147,8 @@ impl Desk {
             let sale = [&compute_budget(SELL_UNITS, 0, LOADED)[..], &[sale]].concat();
             let simulation = self.rpc.simulate(&sign(&self.trader.wallet, &sale, blockhash.hash).0).await?;
             if let Some(err) = simulation.err {
-                fault = Some(format!("{mint} cannot be sold: {err}"));
+                eprintln!("[trade] {mint} cannot be sold: {err}");
+                sold = false;
                 continue;
             }
             self.trader.created(mint, token_program);
@@ -154,31 +156,34 @@ impl Desk {
         }
         self.trader.renew(blockhash, asked);
         let mut tick = tokio::time::interval(TICK);
-        self.send(orders, now_ms())?;
+        self.send(orders, now_ms());
         while !self.trader.idle() {
             tokio::select! {
                 _ = tick.tick() => {}
                 result = self.answer() => result?,
             }
             let now = now_ms();
-            let (receipts, failure) = self.trader.settle(now)?;
+            let (receipts, faults) = self.trader.settle(now)?;
             for receipt in receipts {
                 if let Receipt::Filled { mint, lamports, .. } = receipt {
                     eprintln!("[trade] sold leftover {mint} for {:.4} SOL", lamports as f64 / 1e9);
                 }
             }
-            fault = failure.or(fault);
-            self.send(Vec::new(), now)?;
+            for fault in faults {
+                eprintln!("[trade] {fault}");
+                sold = false;
+            }
+            self.send(Vec::new(), now);
         }
-        Ok(fault)
+        Ok(sold)
     }
 
     /// Returns the deposits of the empty token accounts to the wallet.
-    async fn close_empty(&self) -> Result<(), BoxError> {
+    async fn close_empty(&self, min_slot: u64) -> Result<(), BoxError> {
         let wallet = &self.trader.wallet;
         let owner = wallet.public;
         let empty = async || -> Result<Vec<TokenAccount>, BoxError> {
-            let mut accounts = self.rpc.token_accounts(&owner).await?;
+            let mut accounts = self.rpc.token_accounts(&owner, min_slot).await?;
             accounts.retain(|a| a.tokens == 0 && a.address == ata(&owner, &a.token_program, &a.mint));
             Ok(accounts)
         };
@@ -232,8 +237,8 @@ impl Desk {
     }
 
     /// Sends the transactions due and asks the node for what the trader needs to know.
-    pub fn send(&mut self, orders: Vec<Tx>, now: f64) -> Result<(), BoxError> {
-        for tx in self.trader.send(orders, now)? {
+    pub fn send(&mut self, orders: Vec<Tx>, now: f64) {
+        for tx in self.trader.send(orders, now) {
             let tpu = self.tpu.clone();
             self.tasks.spawn(async move { tpu.send(&tx).await.map(|()| Answer::Sent) });
         }
@@ -253,6 +258,5 @@ impl Desk {
                 });
             }
         }
-        Ok(())
     }
 }

@@ -82,12 +82,8 @@ pub enum Confirmation {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Transaction {
     slot: u64,
-    /// Agave before 4.0 omits it.
-    #[serde(default)]
-    transaction_index: u32,
     meta: Meta,
 }
 
@@ -181,12 +177,13 @@ impl Rpc {
         Ok(answer.value)
     }
 
-    /// Accounts of both token programs.
-    pub async fn token_accounts(&self, owner: &Key) -> Result<Vec<TokenAccount>, BoxError> {
+    /// Accounts of both token programs. Fails on a node that has not reached `min_slot`.
+    pub async fn token_accounts(&self, owner: &Key, min_slot: u64) -> Result<Vec<TokenAccount>, BoxError> {
         let config = json!({
             "encoding": "base64",
             "commitment": COMMITMENT,
             "dataSlice": { "offset": 0, "length": TOKEN_ACCOUNT_HEAD },
+            "minContextSlot": min_slot,
         });
         let of = |program: Key| {
             self.call::<Answer<Vec<Keyed>>>("getTokenAccountsByOwner", json!([owner, { "programId": program }, config]))
@@ -235,7 +232,7 @@ fn result<T: DeserializeOwned>(reply: &[u8]) -> Result<T, BoxError> {
 }
 
 fn landed(signature: Signature, transaction: &Transaction, time: f64) -> std::io::Result<Landed> {
-    let place = Place { slot: transaction.slot, tx: transaction.transaction_index };
+    let place = Place { slot: transaction.slot, tx: 0 };
     Landed::new(signature, place, time, &transaction.meta)
 }
 

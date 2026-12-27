@@ -24,6 +24,8 @@ pub(super) enum Stage {
     Selling(Reason),
     /// The last sale failed.
     Retry(Reason),
+    /// Given up, the event of it is yet to be handled.
+    Lost,
 }
 
 pub(super) struct Holding {
@@ -39,7 +41,7 @@ impl Holding {
     fn exit(&self, price: Option<f64>, time: f64) -> Option<Reason> {
         match self.stage {
             Stage::Open => {}
-            Stage::Selling(_) => return None,
+            Stage::Selling(_) | Stage::Lost => return None,
             Stage::Retry(reason) => return Some(reason),
         }
         let Position { price: entry, peak, exit, opened, .. } = self.position;

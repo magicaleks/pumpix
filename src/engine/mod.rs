@@ -87,7 +87,7 @@ pub struct Engine<S> {
     /// Time of the current input event.
     time: f64,
     late: bool,
-    /// Time of the last trade or creation: without them the stream may be down.
+    /// On paper: time of the last trade or creation. Without them the stream may be down.
     heard: f64,
     /// UTC day since the epoch and its realized result.
     day: u64,
@@ -133,7 +133,7 @@ impl<S: Strategy> Engine<S> {
         if let Some(place) = place {
             self.heard = time;
             if let Execution::Paper(paper) = &mut self.execution {
-                for receipt in paper.settle(place, time, &mut self.book) {
+                for receipt in paper.settle(place, &mut self.book) {
                     self.land(&receipt, notes);
                 }
             }
@@ -158,7 +158,11 @@ impl<S: Strategy> Engine<S> {
             }
             Event::Tick { .. } => {
                 self.handle(*event, notes);
-                for mint in self.book.lost(self.heard, self.settings.idle_ms) {
+                let time = match self.execution {
+                    Execution::Paper(_) => self.heard,
+                    Execution::Real { .. } => time,
+                };
+                for mint in self.book.lost(time, self.settings.idle_ms) {
                     match self.execution {
                         Execution::Paper(_) => {
                             let event = self.abandon(&mint);
@@ -175,11 +179,7 @@ impl<S: Strategy> Engine<S> {
 
     /// Takes what became of a real order. `now` and `notes` as in `on`.
     pub fn receipt(&mut self, receipt: &Receipt, now: f64, notes: &mut Vec<Event>) {
-        let (Receipt::Filled { time, .. }
-        | Receipt::Failed { time, .. }
-        | Receipt::Expired { time, .. }
-        | Receipt::Reverted { time, .. }) = *receipt;
-        self.begin(time, now);
+        self.begin(now, now);
         self.land(receipt, notes);
     }
 
@@ -284,7 +284,8 @@ impl<S: Strategy> Engine<S> {
         if let Execution::Paper(paper) = &mut self.execution {
             paper.forget(mint);
         }
-        let holding = self.book.holding(mint).expect("only a held position is given up");
+        let holding = self.book.holding_mut(mint).expect("only a held position is given up");
+        holding.stage = Stage::Lost;
         let (position, pnl) = (holding.position, -(holding.spent as i64));
         self.result += pnl;
         Event::Abandoned { position, pnl, time: self.time }
@@ -318,6 +319,16 @@ impl<S: Strategy> Engine<S> {
                 Event::Opened(_) | Event::Closed { .. } | Event::Abandoned { .. } | Event::Rejected { .. }
             ) {
                 notes.push(event);
+            }
+            if let (Event::Trade(Trade { mint, .. }) | Event::Opened(Position { mint, .. }), Execution::Real { .. }) =
+                (event, &self.execution)
+            {
+                let complete = self.book.reserves(&mint).is_some_and(|r| r.real_token() == 0);
+                // Such a curve buys nothing back. A sale in flight is decided by its receipt.
+                if complete && self.book.holding(&mint).is_some_and(|h| matches!(h.stage, Stage::Open)) {
+                    let event = self.abandon(&mint);
+                    self.queue.push_back(event);
+                }
             }
             match (event, &self.execution) {
                 (Event::Trade(t), Execution::Real { wallet, .. }) if t.wallet == *wallet => continue,
@@ -357,7 +368,10 @@ impl<S: Strategy> Engine<S> {
             return Err(Reject::Late);
         }
         let tokens = curve::tokens_for(lamports, reserves);
-        if tokens == 0 || lamports > self.settings.max_buy_lamports {
+        let limit = (lamports as u128 * (10_000 + self.settings.slippage_bps) as u128 / 10_000) as u64;
+        if lamports > self.settings.max_buy_lamports
+            || curve::last_buy(tokens, reserves).is_none_or(|last| last.lamports <= limit)
+        {
             return Err(Reject::Size);
         }
         if self.book.buying.len() + self.book.holdings.len() >= self.settings.max_positions {
@@ -366,7 +380,6 @@ impl<S: Strategy> Engine<S> {
         if self.result.min(0).unsigned_abs() >= self.settings.daily_loss_lamports {
             return Err(Reject::DailyLoss);
         }
-        let limit = (lamports as u128 * (10_000 + self.settings.slippage_bps) as u128 / 10_000) as u64;
         self.book.buying.insert(mint, exit);
         let tx = Tx::Buy { mint, tokens, limit };
         match &mut self.execution {
@@ -377,18 +390,12 @@ impl<S: Strategy> Engine<S> {
     }
 
     fn sell(&mut self, mint: Key, reason: Reason) {
-        let complete = self.book.reserves(&mint).is_some_and(|r| r.real_token() == 0);
-        let holding = self.book.holding_mut(&mint).filter(|h| !matches!(h.stage, Stage::Selling(_)));
+        let holding = self.book.holding_mut(&mint).filter(|h| !matches!(h.stage, Stage::Selling(_) | Stage::Lost));
         let Some(holding) = holding else { return };
         holding.stage = Stage::Selling(reason);
         let tx = Tx::Sell { mint, tokens: holding.position.tokens };
         match &mut self.execution {
             Execution::Paper(paper) => paper.send(tx),
-            // The curve buys nothing back once it is complete.
-            Execution::Real { .. } if complete => {
-                let event = self.abandon(&mint);
-                self.queue.push_back(event);
-            }
             Execution::Real { orders, .. } => orders.push(tx),
         }
     }
@@ -715,7 +722,7 @@ mod tests {
 
     fn answer<S: Strategy>(engine: &mut Engine<S>, receipt: Receipt) -> Vec<Event> {
         let mut notes = Vec::new();
-        engine.receipt(&receipt, 0.0, &mut notes);
+        engine.receipt(&receipt, 13.0 * SLOT_MS, &mut notes);
         notes
     }
 
@@ -725,23 +732,11 @@ mod tests {
         notes
     }
 
-    const BUY: Receipt = Receipt::Filled {
-        mint: A,
-        tokens: TOKENS,
-        sol: 98_765_432,
-        lamports: 100_000_000,
-        cost: 5000,
-        time: 11.0 * SLOT_MS,
-    };
-    const SALE: Receipt = Receipt::Filled {
-        mint: A,
-        tokens: TOKENS,
-        sol: 98_765_431,
-        lamports: 97_530_862,
-        cost: 6000,
-        time: 13.0 * SLOT_MS,
-    };
-    const FAILED: Receipt = Receipt::Failed { mint: A, cost: 7000, time: 13.0 * SLOT_MS };
+    const BUY: Receipt =
+        Receipt::Filled { mint: A, tokens: TOKENS, sol: 98_765_432, lamports: 100_000_000, cost: 5000 };
+    const SALE: Receipt =
+        Receipt::Filled { mint: A, tokens: TOKENS, sol: 98_765_431, lamports: 97_530_862, cost: 6000 };
+    const FAILED: Receipt = Receipt::Failed { mint: A, cost: 7000 };
     const SELL: Tx = Tx::Sell { mint: A, tokens: TOKENS };
 
     fn ours(reserves: [Reserves; 2], slot: u64) -> Event {
@@ -773,10 +768,10 @@ mod tests {
         let notes = answer(&mut engine, BUY);
         assert!(matches!(notes[..], [Event::Opened(p)] if p.peak == p.price), "{notes:?}");
 
-        let tick = Event::Tick { time: 162.0 * SLOT_MS };
-        assert_eq!(feed(&mut engine, [other(161, 0), tick]), []);
+        let tick = |slot: f64| Event::Tick { time: slot * SLOT_MS };
+        assert_eq!(feed(&mut engine, [tick(161.0)]), []);
         assert_eq!(engine.orders(), []);
-        assert_eq!(feed(&mut engine, [other(162, 0), tick, tick]), []);
+        assert_eq!(feed(&mut engine, [tick(162.0), tick(162.0)]), []);
         assert_eq!(engine.orders(), [SELL]);
         let notes = answer(&mut engine, SALE);
         let [Event::Closed { pnl, reason: Reason::Timeout, .. }] = notes[..] else { panic!("{notes:?}") };
@@ -800,7 +795,7 @@ mod tests {
     fn a_real_buy_that_expired_or_failed_frees_its_place() {
         let time = 13.0 * SLOT_MS;
         for (receipt, reject, cost) in
-            [(Receipt::Expired { mint: A, time }, Reject::Expired, 0), (FAILED, Reject::Slippage, 7000)]
+            [(Receipt::Expired { mint: A }, Reject::Expired, 0), (FAILED, Reject::Slippage, 7000)]
         {
             let mut engine = real(Exit::default());
             assert_eq!(answer(&mut engine, receipt), [Event::Rejected { mint: A, reject, cost, time }]);
@@ -824,7 +819,7 @@ mod tests {
 
     #[test]
     fn a_position_whose_buy_is_gone_costs_only_fees() {
-        let reverted = Receipt::Reverted { mint: A, cost: 3000, time: 12.0 * SLOT_MS };
+        let reverted = Receipt::Reverted { mint: A, cost: 3000 };
         let mut held = real(Exit::default());
         answer(&mut held, BUY);
         let notes = answer(&mut held, reverted);
@@ -841,13 +836,44 @@ mod tests {
     }
 
     #[test]
-    fn a_real_position_on_a_complete_curve_is_abandoned_without_a_sale() {
-        let mut engine = real(Exit { take: Some(0.5), ..Exit::default() });
+    fn a_real_position_is_abandoned_as_soon_as_its_curve_is_complete() {
+        for opened_before in [true, false] {
+            let mut engine = real(Exit { take: Some(0.5), ..Exit::default() });
+            let mut notes = if opened_before { answer(&mut engine, BUY) } else { Vec::new() };
+            notes.extend(feed(&mut engine, [ours([FRESH, BOUGHT], 11), trade(A, [BOUGHT, DONE], 12, 0)]));
+            if !opened_before {
+                notes.extend(answer(&mut engine, BUY));
+            }
+            assert!(matches!(notes[..], [Event::Opened(_), Event::Abandoned { pnl: -100_005_000, .. }]), "{notes:?}");
+            assert_eq!(engine.result, -100_005_000);
+            assert_eq!(engine.orders(), []);
+            assert!(engine.idle());
+        }
+    }
+
+    #[test]
+    fn a_sale_in_flight_when_the_curve_completes_is_decided_by_its_receipt() {
+        let mut engine = real(Exit::default());
         answer(&mut engine, BUY);
-        let notes = feed(&mut engine, [ours([FRESH, BOUGHT], 11), trade(A, [BOUGHT, DONE], 12, 0)]);
-        assert!(matches!(notes[..], [Event::Abandoned { pnl: -100_005_000, .. }]), "{notes:?}");
-        assert_eq!(engine.orders(), []);
-        assert!(engine.idle());
+        stop(&mut engine);
+        assert_eq!(feed(&mut engine, [ours([FRESH, BOUGHT], 11), trade(A, [BOUGHT, DONE], 12, 0)]), []);
+        assert!(matches!(answer(&mut engine, SALE)[..], [Event::Closed { .. }]));
+    }
+
+    #[test]
+    fn a_buy_that_could_complete_the_curve_is_refused() {
+        // At the end of the curve the tokens of this order cost 100_256_432 lamports.
+        let near = Reserves { virtual_token: 280_500_000_000_000, virtual_sol: 114_759_358_288 };
+        let rejects = |slippage_bps| {
+            let mut engine = engine(Settings { slippage_bps, ..settings() }, |event| match event {
+                Event::Trade(_) => buy(Exit::default()),
+                _ => None,
+            });
+            feed(&mut engine, [created(A), trade(A, [FRESH, near], 10, 0)])
+        };
+        assert_eq!(rejects(0), []);
+        let time = 10.0 * SLOT_MS;
+        assert_eq!(rejects(100), [Event::Rejected { mint: A, reject: Reject::Size, cost: 0, time }]);
     }
 
     #[test]
@@ -856,7 +882,7 @@ mod tests {
         answer(&mut engine, BUY);
         feed(&mut engine, [ours([FRESH, BOUGHT], 11), trade(A, [BOUGHT, DONE], 12, 0)]);
         assert!(engine.idle());
-        assert_eq!(answer(&mut engine, Receipt::Reverted { mint: A, cost: 0, time: 13.0 * SLOT_MS }), []);
+        assert_eq!(answer(&mut engine, Receipt::Reverted { mint: A, cost: 0 }), []);
     }
 
     #[test]

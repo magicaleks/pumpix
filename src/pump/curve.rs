@@ -72,6 +72,14 @@ pub fn buy(tokens: u64, reserves: Reserves, block0: bool) -> Option<Fill> {
     Some(Fill { tokens, body, lamports: body + fees(body, block0) })
 }
 
+/// The buy of `tokens` when they are the last on the curve that `reserves` lie on. One that
+/// completes the curve cannot cost less. `None` when `tokens` is zero.
+pub fn last_buy(tokens: u64, reserves: Reserves) -> Option<Fill> {
+    let virtual_token = VIRTUAL_MINUS_REAL_TOKEN + tokens;
+    let product = reserves.virtual_token as u128 * reserves.virtual_sol as u128;
+    buy(tokens, Reserves { virtual_token, virtual_sol: (product / virtual_token as u128) as u64 }, false)
+}
+
 /// `block0` as in `buy`.
 pub fn sell(tokens: u64, reserves: Reserves, block0: bool) -> Fill {
     let total = reserves.virtual_token as u128 + tokens as u128;
@@ -124,6 +132,16 @@ mod tests {
         assert_eq!(buy(793_100_000_000_001, FRESH, false), None);
         assert_eq!(buy(0, FRESH, false), None);
         assert_eq!(tokens_for(1_000_000_000_000, FRESH), 793_100_000_000_000);
+    }
+
+    #[test]
+    fn the_last_buy_is_priced_at_the_end_of_the_curve() {
+        let tokens = 1_000_000_000_000;
+        let last = last_buy(tokens, FRESH).unwrap();
+        assert_eq!(last, Fill { tokens, body: 409_417_441, lamports: 414_535_160 });
+        let end = Reserves { virtual_token: VIRTUAL_MINUS_REAL_TOKEN + tokens, virtual_sol: 114_595_941_616 };
+        assert_eq!(last_buy(tokens, end), buy(tokens, end, false));
+        assert_eq!(last_buy(0, FRESH), None);
     }
 
     #[test]
