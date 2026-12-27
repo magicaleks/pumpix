@@ -1,4 +1,5 @@
 use std::collections::hash_map::{Entry, HashMap};
+use std::collections::HashSet;
 
 use crate::engine::event::{Event, Place, Position, Reason, Reject};
 use crate::key::Key;
@@ -60,6 +61,8 @@ pub struct Book {
     /// Coins with a buy in flight.
     pub(super) buying: Vec<Key>,
     pub(super) holdings: Vec<Holding>,
+    /// A creation comes again when its block was rolled back.
+    dropped: HashSet<Key>,
 }
 
 impl Book {
@@ -84,10 +87,14 @@ impl Book {
         self.holdings.iter().map(|h| &h.position)
     }
 
-    /// `false` for a trade of an unknown coin and for what is older than the coin's last trade.
+    /// `false` for a trade of an unknown coin, for what is older than the coin's last trade and
+    /// for a repeated creation.
     pub(super) fn take(&mut self, event: &Event) -> bool {
         match event {
             Event::Created(coin) => {
+                if self.dropped.contains(&coin.mint) {
+                    return false;
+                }
                 let Entry::Vacant(entry) = self.coins.entry(coin.mint) else { return false };
                 let (seen, place) = (coin.time, coin.place);
                 entry.insert(Curve { reserves: Some(Reserves::FRESH), seen, place, closed: false });
@@ -116,7 +123,10 @@ impl Book {
                 self.holdings.retain(|h| h.position.mint != position.mint);
                 self.coins.get_mut(&position.mint).expect("a held coin stays in the book").closed = true;
             }
-            Event::Tick { .. } | Event::Rejected { .. } | Event::Dropped { .. } => {}
+            Event::Dropped { mint, .. } => {
+                self.dropped.insert(*mint);
+            }
+            Event::Tick { .. } | Event::Rejected { .. } => {}
         }
         true
     }
@@ -144,7 +154,7 @@ impl Book {
 
     /// Forgets the coins that cannot be traded any more or are idle, and returns them.
     pub(super) fn sweep(&mut self, time: f64, idle_ms: f64) -> Vec<Key> {
-        let Self { coins, buying, holdings } = self;
+        let Self { coins, buying, holdings, .. } = self;
         let dropped = coins.extract_if(|mint, curve| {
             (curve.closed || curve.reserves.is_some_and(|r| r.real_token() == 0) || time - curve.seen >= idle_ms)
                 && !buying.contains(mint)

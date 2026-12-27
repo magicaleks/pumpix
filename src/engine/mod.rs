@@ -471,6 +471,14 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_coin_does_not_come_back_when_its_creation_is_received_again() {
+        let mut engine = engine(settings(), |_| None);
+        let gap = Event::Gap { time: 10.0 * SLOT_MS };
+        feed(&mut engine, [created(A), gap, created(A), trade(A, [FRESH, UP_7], 11, 0)]);
+        assert_eq!(engine.strategy.seen, [created(A), gap, Event::Dropped { mint: A, time: 10.0 * SLOT_MS }]);
+    }
+
+    #[test]
     fn a_position_is_sold_after_a_gap_only_at_a_price_seen_since() {
         let holding = || {
             let mut engine = engine(settings(), |event| match event {
