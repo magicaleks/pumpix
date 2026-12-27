@@ -1,7 +1,8 @@
 use std::collections::hash_map::{Entry, HashMap};
 use std::collections::HashSet;
 
-use crate::engine::event::{Event, Place, Position, Reason, Reject};
+use crate::engine::event::{Event, Place, Position, Reason};
+use crate::engine::strategy::Exit;
 use crate::key::Key;
 use crate::pump::curve::Reserves;
 
@@ -18,10 +19,9 @@ pub(super) struct Curve {
     pub closed: bool,
 }
 
-#[derive(PartialEq)]
 pub(super) enum Stage {
     Open,
-    Selling,
+    Selling(Reason),
     /// The last sale failed.
     Retry(Reason),
 }
@@ -30,6 +30,8 @@ pub(super) struct Holding {
     pub position: Position,
     pub stage: Stage,
     pub failures: u32,
+    /// Lamports paid for the position so far, with the costs of all its transactions.
+    pub spent: u64,
 }
 
 impl Holding {
@@ -37,7 +39,7 @@ impl Holding {
     fn exit(&self, price: Option<f64>, time: f64) -> Option<Reason> {
         match self.stage {
             Stage::Open => {}
-            Stage::Selling => return None,
+            Stage::Selling(_) => return None,
             Stage::Retry(reason) => return Some(reason),
         }
         let Position { price: entry, peak, exit, opened, .. } = self.position;
@@ -61,7 +63,7 @@ impl Holding {
 pub struct Book {
     pub(super) coins: HashMap<Key, Curve>,
     /// Coins with a buy in flight.
-    pub(super) buying: Vec<Key>,
+    pub(super) buying: HashMap<Key, Exit>,
     pub(super) holdings: Vec<Holding>,
     /// A creation comes again when its block was rolled back.
     dropped: HashSet<Key>,
@@ -116,11 +118,6 @@ impl Book {
             Event::Gap { time } => {
                 self.coins.values_mut().for_each(|c| *c = Curve { reserves: None, seen: *time, closed: true, ..*c });
             }
-            Event::Opened(position) => {
-                self.buying.retain(|m| *m != position.mint);
-                self.holdings.push(Holding { position: *position, stage: Stage::Open, failures: 0 });
-            }
-            Event::Rejected { mint, reject: Reject::Slippage | Reject::Gap, .. } => self.buying.retain(|m| m != mint),
             Event::Closed { position, .. } => self.holdings.retain(|h| h.position.mint != position.mint),
             Event::Abandoned { position, .. } => {
                 self.holdings.retain(|h| h.position.mint != position.mint);
@@ -129,7 +126,7 @@ impl Book {
             Event::Dropped { mint, .. } => {
                 self.dropped.insert(*mint);
             }
-            Event::Tick { .. } | Event::Rejected { .. } => {}
+            Event::Tick { .. } | Event::Opened(_) | Event::Rejected { .. } => {}
         }
         true
     }
@@ -160,7 +157,7 @@ impl Book {
         let Self { coins, buying, holdings, .. } = self;
         let dropped = coins.extract_if(|mint, curve| {
             (curve.closed || curve.reserves.is_some_and(|r| r.real_token() == 0) || time - curve.seen >= idle_ms)
-                && !buying.contains(mint)
+                && !buying.contains_key(mint)
                 && !holdings.iter().any(|h| h.position.mint == *mint)
         });
         let mut dropped: Vec<Key> = dropped.map(|(mint, _)| mint).collect();
@@ -173,14 +170,13 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::strategy::Exit;
 
     #[test]
     fn exits_go_stop_trailing_take_timeout() {
         let exit = Exit { stop: Some(0.2), take: Some(0.5), trailing: Some(0.3), timeout_ms: Some(1000.0) };
         let reason = |price, peak, time| {
             let position = Position { mint: Key([1; 32]), tokens: 1, cost: 1, price: 100.0, peak, exit, opened: 500.0 };
-            Holding { position, stage: Stage::Open, failures: 0 }.exit(price, time)
+            Holding { position, stage: Stage::Open, failures: 0, spent: 1 }.exit(price, time)
         };
         assert_eq!(reason(Some(79.0), 200.0, 1500.0), Some(Reason::Stop));
         assert_eq!(reason(Some(160.0), 250.0, 1500.0), Some(Reason::Trailing));

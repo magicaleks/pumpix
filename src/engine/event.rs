@@ -70,8 +70,11 @@ pub enum Reason {
     Stop,
     Take,
     Trailing,
+    /// The exit rule, or no trade of the coin for `idle_ms` since a gap.
     Timeout,
     Strategy,
+    /// The engine was stopped.
+    Stopped,
 }
 
 /// Why a buy gave no position.
@@ -90,8 +93,12 @@ pub enum Reject {
     DailyLoss,
     /// The transaction landed past the price limit or where the curve had too few tokens left.
     Slippage,
-    /// The stream was interrupted before the buy landed.
+    /// On paper: the stream was interrupted before the buy landed.
     Gap,
+    /// The transaction never landed.
+    Expired,
+    /// The engine was stopped.
+    Stopped,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize)]
@@ -114,8 +121,9 @@ pub enum Event {
         reason: Reason,
         time: f64,
     },
-    /// Every attempt to sell failed, or the coin did not trade again after a gap. The tokens stay
-    /// on the wallet, `pnl` counts them as lost.
+    /// Every attempt to sell failed, the curve is complete or, on paper, the coin did not trade
+    /// again after a gap: the tokens stay on the wallet, `pnl` counts them as lost. Or the buy
+    /// itself is gone from the chain.
     Abandoned {
         position: Position,
         pnl: i64,
@@ -131,6 +139,48 @@ pub enum Event {
     /// The engine forgot the coin; nothing more will come about it.
     Dropped {
         mint: Key,
+        time: f64,
+    },
+}
+
+/// Start of a real session.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Session {
+    pub wallet: Key,
+    /// UTC day since the epoch and its realized result so far, lamports.
+    pub day: u64,
+    pub result: i64,
+}
+
+/// What became of an order: one receipt each, except for `Reverted`. `cost` is what the network
+/// took, lamports, `time` is Unix ms.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Receipt {
+    Filled {
+        mint: Key,
+        tokens: u64,
+        /// Lamports that entered or left the curve, without fees.
+        sol: u64,
+        /// What the wallet paid or received, without `cost`.
+        lamports: u64,
+        cost: u64,
+        time: f64,
+    },
+    Failed {
+        mint: Key,
+        cost: u64,
+        time: f64,
+    },
+    /// Never landed and never will.
+    Expired {
+        mint: Key,
+        time: f64,
+    },
+    /// The filled buy of a position still held is not on the chain: its block was dropped. A sale
+    /// in flight gets its own receipt all the same.
+    Reverted {
+        mint: Key,
+        cost: u64,
         time: f64,
     },
 }
