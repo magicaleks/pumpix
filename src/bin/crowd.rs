@@ -45,13 +45,13 @@ impl Strategy for Crowd {
                 }
             }
             Event::Opened(position) => {
-                self.telegram.send(format!("Куплено {} за {:.4} SOL", position.mint, position.cost as f64 / 1e9));
+                self.telegram.send(format!("Bought {} for {:.4} SOL", position.mint, position.cost as f64 / 1e9));
             }
             Event::Closed { position, pnl, .. } => {
-                self.telegram.send(format!("Продано {}, результат {:+.4} SOL", position.mint, *pnl as f64 / 1e9));
+                self.telegram.send(format!("Sold {}, PnL {:+.4} SOL", position.mint, *pnl as f64 / 1e9));
             }
             Event::Abandoned { position, .. } => {
-                self.telegram.send(format!("Не удалось продать {}", position.mint));
+                self.telegram.send(format!("Failed to sell {}", position.mint));
             }
             Event::Dropped { mint, .. } => {
                 self.buyers.remove(mint);

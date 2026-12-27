@@ -1,37 +1,37 @@
 # pumpix
 
-Торговый движок для bonding curve pump.fun. Новая стратегия — это файл в `src/bin` и файл в `configs`, `src/engine` ради неё не меняется.
+pumpix is a trading engine for the pump.fun bonding curve. Add a strategy with one file in `src/bin` and one in `configs`. Leave `src/engine` unchanged.
 
-Перед работой над стратегией прочитайте `docs/strategies.md`. Образец кода — `src/bin/crowd.rs`. Запуск и настройки движка описаны в `README.md`.
+Read `docs/strategies.md` before working on a strategy. Use `src/bin/crowd.rs` as a reference. See `README.md` for setup and engine settings.
 
-## Команды
+## Commands
 
-- Проверка сборки: `cargo check --offline --all-targets`
-- Тесты: `cargo test --offline`, один тест: `cargo test --offline <имя>`
-- Проверка стратегии на скрытые часы, случайность и порядок обхода: команда `replay`, раздел «Повтор записи» в `docs/strategies.md`
+- Check all targets with `cargo check --offline --all-targets`.
+- Run all tests with `cargo test --offline` or one test with `cargo test --offline <name>`.
+- Use `replay` to detect hidden clock reads, randomness, and iteration order dependencies. See “Replay” in `docs/strategies.md`.
 
-## Где искать
+## Code map
 
 - `src/engine/strategy.rs`: `Strategy`, `Order`, `Exit`
-- `src/engine/event.rs`: события, `Position`, причины закрытий и отказов
-- `src/engine/book.rs`: что стратегия может узнать о монетах и позициях
-- `src/pump/curve.rs`: цена, остаток токенов, покупка и продажа с комиссиями. Своих формул кривой в стратегии не пишите
+- `src/engine/event.rs` defines events, `Position`, and reasons for exits and rejections.
+- `src/engine/book.rs` exposes coin and position data to strategies.
+- `src/pump/curve.rs` computes prices, remaining tokens, and buy and sell amounts including fees. Never reimplement curve formulas in a strategy.
 
-## Правила стратегий
+## Strategy rules
 
-Одни и те же события должны давать одни и те же ордера: стратегия без изменений работает на живом потоке и на записи. Поэтому в `on_event`:
+The same events must produce the same orders in live sessions and replays. Follow these rules in `on_event`.
 
-- Время берётся только из событий. `SystemTime`, `Instant` и `run::now_ms` запрещены.
-- Нет случайных чисел.
-- Порядок обхода `HashMap` и `HashSet` не влияет на ордера: он меняется от запуска к запуску. Обходите `Vec`, `BTreeMap` или сортируйте.
-- Нет сети, диска, блокировок и ожидания: пока `on_event` не вернулся, ждут и выходы из позиций. `Telegram::send` не блокирует, его вызывать можно.
+- Read time only from events. Never use `SystemTime`, `Instant`, or `run::now_ms`.
+- Never use random numbers.
+- Keep orders independent of `HashMap` and `HashSet` iteration order, which varies between runs. Iterate over a `Vec` or `BTreeMap`, or sort first.
+- Avoid network and disk I/O, locks, and waits. Even position exits must wait for `on_event` to return. You may call the nonblocking `Telegram::send`.
 
-И для всей стратегии:
+These rules apply throughout the strategy.
 
-- Состояние монеты удаляется на `Event::Dropped`, иначе память растёт, пока программа работает.
-- `stop`, `take`, `trailing` и `timeout_ms` исполняет движок. Не повторяйте их в стратегии, `Order::Sell` нужен для остальных причин продать.
-- Оповещения отправляет сама стратегия, движок не шлёт ничего.
+- Remove coin state on `Event::Dropped` to prevent unbounded memory growth.
+- Leave `stop`, `take`, `trailing`, and `timeout_ms` to the engine. Use `Order::Sell` for other exit conditions.
+- Send notifications from the strategy. The engine sends none.
 
-## Адаптеры данных
+## Data adapters
 
-Адаптер превращает сторонние данные в запись для бектеста. Добавляйте и меняйте адаптеры свободно: согласование для этого не нужно, правки движка тоже. Движок от адаптеров не зависит и их источники не упоминает. Как написать адаптер: `docs/adapters.md`.
+Adapters convert external data into recordings for backtesting. You can add or modify adapters without approval or engine changes. Keep the engine independent of adapters and free of references to their sources. See `docs/adapters.md`.

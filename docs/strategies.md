@@ -1,59 +1,59 @@
-# Как написать стратегию
+# Writing a strategy
 
-Стратегия — это тип, который реализует `Strategy` из `src/engine/strategy.rs`. Она получает события по одному и отвечает ордерами. Готовый пример целиком: `src/bin/crowd.rs`, он покупает монету, когда её купило достаточно разных кошельков.
+A strategy implements `Strategy` from `src/engine/strategy.rs`. It receives one event at a time and responds with orders. For a complete example, see `src/bin/crowd.rs`, which buys a coin once enough distinct wallets have bought it.
 
-Обязательные правила для кода стратегии собраны в [CLAUDE.md](../CLAUDE.md#правила-стратегий). Прочитайте их до того, как писать `on_event`.
+Read the [strategy rules](../CLAUDE.md#strategy-rules) before implementing `on_event`.
 
-## Путь события
+## Event processing
 
-На каждое событие потока движок по порядку:
+For each incoming event, the engine performs these steps in order.
 
-1. Завершает ордера, которым пора исполниться. Их итог (`Opened`, `Closed`, `Abandoned`, `Rejected`) стратегия получает раньше самого события.
-2. Обновляет `Book`: резервы монет и открытые позиции.
-3. Проверяет правила выхода и отправляет продажи.
-4. Вызывает `on_event`. В `book` событие уже учтено.
-5. Принимает ордера, которые вернула стратегия. Если покупка не прошла проверку, стратегия тут же получит `Rejected`.
+1. Settle orders due for execution. The strategy receives their results (`Opened`, `Closed`, `Abandoned`, `Rejected`) before the incoming event.
+2. Update coin reserves and open positions in `Book`.
+3. Check exit rules and submit sell orders.
+4. Call `on_event`. The current event is already reflected in `book`.
+5. Process the strategy’s orders. If a buy fails validation, the strategy receives `Rejected` immediately.
 
-Принятый ордер исполняется не сразу. Между `Order::Buy` и `Opened` проходит задержка из настроек, за это время приходят другие сделки и цена меняется.
+The configured execution delay separates `Order::Buy` from `Opened`. Other trades can move the price in the meantime.
 
-## События
+## Events
 
-| Событие | Когда приходит | Что делать |
+| Event | Trigger | Suggested action |
 |---|---|---|
-| `Created` | создана монета | завести её состояние |
-| `Trade` | сделка с монетой, которую движок знает | обновить состояние, решить, покупать или продавать |
-| `Tick` | регулярно, даже если сделок нет | то, что зависит от времени, а не от сделки |
-| `Gap` | поток прервался или вернулся, сделки за это время потеряны | сбросить накопленное сразу по многим монетам; решить, держать ли открытые позиции |
-| `Opened` | покупка исполнена | оповестить |
-| `Closed` | позиция продана | оповестить, учесть `pnl` |
-| `Abandoned` | продать не удалось, токены остались на кошельке | оповестить, учесть `pnl` |
-| `Rejected` | покупка не дала позиции, причина в `reject` | снять отметку о покупке в пути, если она есть |
-| `Dropped` | движок забыл монету, событий о ней больше не будет | удалить её состояние |
+| `Created` | A new coin appears | Initialize its state |
+| `Trade` | A known coin trades | Update state and decide whether to buy or sell |
+| `Tick` | A regular timer fires, even without trades | Evaluate time-based conditions |
+| `Gap` | The feed disconnects or resumes with missing trades | Reset cross-coin statistics and decide whether to keep positions |
+| `Opened` | A buy fills | Send a notification |
+| `Closed` | A position sells | Notify and record `pnl` |
+| `Abandoned` | A sale fails and the wallet retains the tokens | Notify and record `pnl` |
+| `Rejected` | A buy fails for the reason in `reject` | Clear any pending buy flag |
+| `Dropped` | The engine stops tracking the coin and sending events for it | Remove its state |
 
-Поля описаны в `src/engine/event.rs`. Сверх этого стоит знать:
+See `src/engine/event.rs` for field definitions. Keep these details in mind.
 
-- Движок знает только монеты, создание которых увидел сам. Сделок остальных стратегия не получает.
-- Покупка в той же транзакции, что и создание монеты, приходит отдельным `Trade` с тем же `place`. Она попадёт и в счётчик покупателей.
-- `Trade::reserves` — это кривая после сделки. Цену даёт `reserves.price()`, остаток до конца кривой `reserves.real_token()`. Пока позиция открыта, в резервы входит и наша paper-покупка.
-- `place` показывает место транзакции в цепочке, `time` — когда её получил движок. Сделки иногда приходят не по порядку, поэтому и `place`, и `time` могут немного отступить назад. Окна в секундах считайте по `time`, расстояние между сделками по `place`.
+- The strategy only receives trades for coins whose creation the engine observed.
+- A buy in the creation transaction arrives as a separate `Trade` with the same `place`. It counts toward the buyer threshold.
+- `Trade::reserves` describes the curve after the trade. Use `reserves.price()` for the price and `reserves.real_token()` for the remaining tokens. Reserves include the simulated purchase while the position is open.
+- `place` locates the transaction on-chain. `time` records when the engine received it. Both can move slightly backward when trades arrive out of order. Use `time` for time windows and `place` for distances between transactions.
 
-## Ордеры
+## Orders
 
-**`Order::Buy`** покупает на `lamports` по цене на момент ордера. К исполнению покупка может подорожать в пределах `slippage_bps`, поэтому `Position::cost` бывает больше `lamports`. Если цена ушла дальше, придёт `Rejected` с причиной `Slippage` и потраченной комиссией в `cost`. Покупку, которая была в пути во время обрыва потока, движок снимает с причиной `Gap`. Остальные причины отказа приходят сразу. Кроме `Slippage`, отказы ничего не стоят.
+**`Order::Buy`** requests the tokens that `lamports` would buy at the current price. The price can rise within `slippage_bps` before execution, so `Position::cost` can exceed `lamports`. A larger increase triggers `Rejected` with reason `Slippage` and the transaction fee in `cost`. A feed interruption cancels pending buys with reason `Gap`. Other rejections arrive immediately. Only `Slippage` incurs a fee.
 
-**`Order::Sell`** продаёт позицию целиком. Если позиции нет или её продажа уже отправлена, он молча ничего не делает. Поэтому монету, покупка которой ещё в пути, продать нельзя: дождитесь `Opened`.
+**`Order::Sell`** sells the entire position. It silently does nothing if there is no position or a sale is already pending. Wait for `Opened` before trying to sell.
 
-На монету бывает одна позиция. После `Closed` ту же монету можно купить снова; если этого не нужно, запомните её сами. После `Abandoned` движок её больше не купит.
+Each coin can have one position. After `Closed`, you can buy it again. Track previous purchases yourself to prevent reentry. After `Abandoned`, the engine blocks further buys of that coin.
 
-## Выходы
+## Exit rules
 
-Правила `Exit` передаются вместе с покупкой. Правило `None`, в настройках `null`, не действует, но указать в настройках нужно все четыре. Доли пишутся числом: `0.2` — это 20%. `stop`, `trailing` и `take` проверяются на сделках монеты, `timeout_ms` ещё и на `Tick`. Если сработало несколько, причина выбирается в порядке `stop`, `trailing`, `take`, `timeout_ms`.
+Each buy carries an `Exit`. Include all four settings and use `null` (`None`) to disable a rule. Express percentages as fractions, e.g. `0.2` for 20%. The engine checks `stop`, `trailing`, and `take` on each trade in the coin. It also checks `timeout_ms` on ticks. If several rules fire together, priority goes to `stop`, then `trailing`, `take`, and finally `timeout_ms`.
 
-- Правило решает, когда продавать, а не по какой цене. Продажа исполнится с задержкой, и результат может быть хуже порога.
-- Правило сравнивает цену кривой со средней ценой входа. Комиссии в неё не входят, а сама покупка цену уже подняла, поэтому слишком близкий `take` сработает сразу и закроет позицию в убыток.
-- Если все правила пустые, позицию закроет только `Order::Sell`.
+- Rules determine when to submit a sale. Execution delays can lead to a worse fill price.
+- The engine compares the curve price with the average entry price excluding fees. The purchase itself raises the curve price, so a tight `take` can trigger immediately and close at a loss.
+- With all rules disabled, only `Order::Sell` can close the position.
 
-`Order::Sell` нужен для причин, которых в `Exit` нет. Например, продать вслед за создателем монеты:
+Use `Order::Sell` for custom exits. This example sells when the coin’s creator sells.
 
 ```rust
 use std::collections::HashMap;
@@ -88,74 +88,74 @@ impl Strategy for CreatorExit {
 }
 ```
 
-## Состояние
+## State
 
-Состояние монеты храните в `HashMap<Key, _>`: запись появляется на `Created` и исчезает на `Dropped`. `Dropped` приходит по каждой монете, когда по ней давно нет сделок, её кривая заполнилась, поток прервался или позиция брошена. Пока есть позиция или покупка в пути, движок монету не забывает.
+Store per-coin state in a `HashMap<Key, _>`. Insert on `Created` and remove on `Dropped`. The engine drops a coin after prolonged inactivity, curve completion, a feed interruption, or position abandonment. It retains coins with open positions or pending buys.
 
-Открытые позиции отдают `book.position(&mint)` и `book.positions()`, повторно их не храните. На `Closed` и `Abandoned` позиции в `book` уже нет, берите её из события.
+Use `book.position(&mint)` and `book.positions()` instead of storing copies of open positions. By the time `Closed` or `Abandoned` arrives, the position has left `book`. Read it from the event.
 
-Покупку в пути `Book` не показывает: отметьте её сами или, как `crowd`, удалите монету из кандидатов в момент ордера.
+`Book` omits pending buys. Track them yourself or follow `crowd` and remove a coin from consideration when you submit the order.
 
-После `Gap` движок не покупает монеты, созданные до обрыва, и сам пришлёт по ним `Dropped`, поэтому их состояние чистить отдельно не нужно. Цена монеты с открытой позицией неизвестна до её следующей сделки: `book.reserves` вернёт `None`, а продажа подождёт. Если поток вернулся, а сделок по ней нет дольше `idle_ms`, придёт `Abandoned`. Обработки требует то, что стратегия копит сразу по многим монетам, например статистика кошельков.
+After a `Gap`, the engine blocks buys of coins created before the interruption and emits `Dropped` for them. Let that event handle cleanup. For an open position, `book.reserves` returns `None` and sales wait until the coin trades again. If the feed resumes but the coin goes without trades for longer than `idle_ms`, the engine emits `Abandoned`. Handle any state shared across coins, such as wallet statistics, separately.
 
-## Настройки
+## Settings
 
-Файл настроек состоит из двух разделов. `run` читает движок, лимиты и задержки описаны в [README](../README.md#настройки-движка). `strategy` принадлежит стратегии: это её структура `Params`, в которой лежат пороги, размер покупки и `Exit`. Всё, что вы захотите подбирать в бектесте, должно быть там, а не константой в коде.
+The settings file has two sections. The engine reads `run`. See [engine settings](../README.md#engine-settings) for limits and delays. The strategy reads `strategy` into its `Params` structure, which holds thresholds, buy size, and `Exit`. Put every parameter you plan to tune in this section instead of hardcoding it.
 
-Ставьте на `Params` атрибут `#[serde(deny_unknown_fields)]`: опечатка в имени поля остановит запуск, а не превратится в незамеченную настройку.
+Add `#[serde(deny_unknown_fields)]` to `Params` so a misspelled field stops startup instead of going unnoticed.
 
-## От идеи до запуска
+## From idea to live feed
 
-1. Запишите условие покупки через поля событий. Если для него нужно то, чего в событиях нет, стратегии эти данные взять неоткуда.
-2. Скопируйте `src/bin/crowd.rs` в `src/bin/<имя>.rs`. Cargo сам соберёт из файла программу с этим именем. Замените `Params`, состояние и `on_event`.
-3. Скопируйте `configs/crowd.json` в `configs/<имя>.json`. Задайте раздел `strategy`, свою папку `run.dir` и проверьте лимиты движка.
-4. Проверьте сборку и сверьте код с правилами: команда и правила в [CLAUDE.md](../CLAUDE.md).
-5. Проверьте идею бектестом.
-6. Запустите стратегию на живом потоке командой из [README](../README.md#запуск) и сравните результат с бектестом.
-7. Повторите запись этого запуска через `replay`.
+1. Define the entry condition using event fields. The strategy can only use information available in those events.
+2. Copy `src/bin/crowd.rs` to `src/bin/<name>.rs`. Cargo builds a binary with that name. Replace `Params`, the strategy state, and `on_event`.
+3. Copy `configs/crowd.json` to `configs/<name>.json`. Set `strategy`, choose a dedicated `run.dir`, and review the engine limits.
+4. Check the build and review the [strategy rules and commands](../CLAUDE.md).
+5. Backtest the strategy.
+6. Run it on the live feed using the [quick start](../README.md#quick-start) and compare results with the backtest.
+7. Replay that session with `replay`.
 
-## Бектест
+## Backtesting
 
 ```bash
-cargo run --release --bin <имя> -- backtest configs/<имя>.json <сетка.json> <дата> <файл.rec>...
+cargo run --release --bin <name> -- backtest configs/<name>.json <grid.json> <date> <file.rec>...
 ```
 
-Записи берутся из папок `run.dir` прошлых запусков или из [адаптеров](adapters.md). Сетка сопоставляет путям в файле настроек (JSON Pointer) списки значений:
+Use recordings from previous sessions in `run.dir` or from [adapters](adapters.md). The grid maps JSON Pointer paths in the settings file to lists of values.
 
 ```json
 { "/strategy/buyers": [20, 30], "/strategy/exit/stop": [0.2, 0.3] }
 ```
 
-Бектест прогоняет все сочетания и выбирает лучшее по сделкам, открытым до даты. Сделки, открытые после неё, показываются только для выбранного сочетания. По ним и судите о стратегии. Сетка меняет только раздел `strategy`: условия рынка вроде задержки подбирать нельзя.
+The backtester evaluates every combination on trades opened before the split date. It reports trades opened on or after that date only for the selected combination. Use these holdout results to evaluate the strategy. The grid can vary only `strategy` fields. Market conditions such as execution delays stay fixed.
 
-Лучшим считается сочетание с наибольшим результатом без самой удачной сделки. Позиции, открытые на дату разделения и в конце записей, считаются проданными по последней цене.
+The engine selects the highest PnL after excluding the largest winning trade. It values positions still open at the split or at the end of the recordings as if sold at the last available price.
 
-Колонка `halted` показывает, сколько дней сочетание не доторговало из-за `daily_loss_lamports`. Такие результаты сравнивать нельзя: сочетания остановились в разное время. Для подбора параметров поднимите этот лимит в отдельном файле настроек.
+The `halted` column counts days cut short by `daily_loss_lamports`. Avoid comparing combinations that stopped trading at different times. For parameter selection, raise this limit in a separate settings file.
 
-Paper-исполнение, живое и в бектесте, считает, что остальные торгуют так, будто нашей покупки не было. Чем больше покупка относительно кривой, тем меньше ему можно верить.
+Live paper trading and backtesting both assume that other participants trade as if your purchase never happened. The larger your purchase relative to the curve, the less reliable this assumption becomes.
 
-## Повтор записи
+## Replay
 
 ```bash
-cargo run --release --bin <имя> -- replay configs/<имя>.json <файл.rec>
+cargo run --release --bin <name> -- replay configs/<name>.json <file.rec>
 ```
 
-`replay` прогоняет одну запись и печатает то же, что живой запуск пишет в `.jsonl`. С теми же настройками вывод должен совпасть с `.jsonl` того же запуска побайтно; не хватать может только хвоста, если процесс убили. Любое другое расхождение значит, что решение зависит не только от событий: ищите часы, случайность или порядок обхода `HashMap`.
+`replay` processes one recording and prints the events that a live session writes to `.jsonl`. With the same settings, the output should match the original log byte for byte. Killing the process can truncate the end. Any other difference suggests a dependency on clock reads, randomness, or `HashMap` iteration order.
 
-Результат по `.jsonl` — это сумма `pnl` из `closed` и `abandoned` минус `cost` из `rejected`.
+To calculate the result from `.jsonl`, sum `pnl` for `closed` and `abandoned`, then subtract `cost` for `rejected`.
 
-## Как не обмануть себя
+## Avoiding backtest bias
 
-- **Место в слоте решает почти всё.** Настоящая покупка попадает в цепочку заметно позже сделки, на которую отвечает: между ними обычно проходит порядка сотни чужих транзакций. Преимущество должно пережить эту задержку. Проверьте стратегию с несколькими реалистичными `delay_txs`, но отдельными прогонами: задержку выбирает не стратегия, а в общей сетке победит самая удобная.
-- **История кошелька на той же монете выдаёт будущее.** Прибыль кошелька, его итоговый объём или время удержания известны только после его сделок. Признак годится, если его можно посчитать из событий, пришедших до решения о покупке. То же со списками кошельков, собранными заранее: проверочные дни в них попадать не должны.
-- **Правила, подобранные под прошлых победителей, ломаются на новых данных.** Поэтому дата в бектесте делит дни на подбор и проверку. Если после взгляда на проверочные дни вы поменяли пороги или код, эти дни стали днями подбора и для проверки нужны новые.
+- **Model execution delays.** Around a hundred other transactions can land between a signal and a buy. Test several realistic `delay_txs` values in separate runs. Including delays in the parameter grid would favor the most convenient market conditions.
+- **Avoid look-ahead bias.** A wallet’s eventual profit, total volume, and holding time on a coin can reveal future activity. Compute features only from events available before the buy decision. Keep holdout days out of precomputed wallet lists too.
+- **Preserve unseen data.** Once you adjust thresholds or code in response to holdout results, those days become training data. Evaluate the revised strategy on fresh days.
 
-## Частые ошибки
+## Common mistakes
 
-| Ошибка | Что получится |
+| Mistake | Consequence |
 |---|---|
-| `lamports` стратегии больше `max_buy_lamports` | запуск пройдёт, но каждая покупка вернётся с `Rejected` и причиной `Size` |
-| отметка о покупке в пути снимается только на `Opened` | после первого отказа стратегия больше не купит эту монету |
-| покупка повторяется в ответ на `Rejected` | о втором отказе по той же монете за одно событие движок не сообщит, и отметка о покупке зависнет. Повторяйте на следующем событии |
-| счётчик покупок вместо множества кошельков | один кошелёк, купивший много раз, выглядит как толпа |
-| условие по времени проверяется только на `Trade` | по монете без сделок оно не сработает, для него есть `Tick` |
+| Setting `lamports` above `max_buy_lamports` | Startup succeeds, but every buy triggers `Rejected` with reason `Size`. |
+| Clearing a pending buy flag only on `Opened` | The first rejection prevents any further buys of that coin. |
+| Retrying immediately on `Rejected` | The engine suppresses a second rejection for the same coin during one input event, leaving the flag set. Wait for the next event. |
+| Counting buys instead of distinct wallets | One repeat buyer can look like a crowd. |
+| Checking time only on `Trade` | The condition never fires when trading stops. Use `Tick`. |

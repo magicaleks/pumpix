@@ -1,63 +1,65 @@
 # pfn-pack
 
-Превращает пак сделок pfn в запись `.rec` для бектеста. Служит и примером адаптера: формат источника разбирает `src/pack.rs`, порядок событий и запись — `src/main.rs`.
+Convert a pfn trade pack into a `.rec` recording for backtesting. This adapter also serves as an example. `src/pack.rs` parses the source format and `src/main.rs` orders and writes events.
 
-## Запуск
+## Usage
 
 ```bash
-cargo run --release -- <папка пака> <первый день> <последний день> <файл.rec>
+cargo run --release -- <pack-dir> <first-day> <last-day> <output.rec>
 ```
 
-Дни задаются по UTC в виде `2026-01-31`, последний входит в запись. Готовый файл не перезаписывается, недописанный после ошибки удаляется.
+Use UTC dates such as `2026-01-31`. The range includes the last day. The adapter refuses to overwrite an existing file and removes partial output on error.
 
-В запись попадают монеты, созданные в эти дни на обычной кривой к SOL, и их сделки до конца последнего дня. Монета, первая сделка которой не покупка с нетронутой кривой, пропускается: начало её истории потеряно. Дни, за которые пак неполный, программа не берёт: в них остались только монеты, которые торговались и позже, и бектест был бы завышен.
+The recording includes coins created on the standard SOL curve during the selected days and their trades through the final day. The adapter skips coins whose first recorded trade is not a buy on a fresh curve because their early history is missing. It excludes incomplete days because they contain only coins that continued trading later, which would bias the backtest.
 
-## Формат пака
+## Pack format
 
-Пак — это папка с сегментами. Сегмент состоит из двух файлов с одним именем: `.header` перечисляет монеты, `.content` хранит их сделки. Числа записаны little-endian, поля идут подряд без выравнивания.
+A pack is a directory of segments. Each segment has two files with the same base name. The `.header` file lists coins and the `.content` file stores trades. Numbers are little-endian and fields have no alignment padding.
 
-`.header`, 106 байт на монету:
+### Header · 106 bytes per coin
 
-| Смещение | Тип | Поле |
+| Offset | Type | Field |
 |---|---|---|
-| 8 | f64 | где начинаются сделки в `.content` |
-| 16 | f64 | сколько байт они занимают |
-| 32 | [u8; 32] | адрес монеты |
-| 64 | u8 | флаги пары, `0x10` — mayhem |
-| 65 | u8 | 1, если история начинается с покупки создателя |
-| 66 | u32 | число сделок |
-| 90 | f64 | время первой сделки |
-| 98 | f64 | время последней сделки |
+| 8 | f64 | Start offset of trades in `.content` |
+| 16 | f64 | Length of trade data in bytes |
+| 32 | [u8; 32] | Mint address |
+| 64 | u8 | Pair flags (`0x10` for mayhem) |
+| 65 | u8 | 1 if history starts with the creator’s buy |
+| 66 | u32 | Trade count |
+| 90 | f64 | First trade time |
+| 98 | f64 | Last trade time |
 
-Когда по монете появляются новые сделки, в пак дописывается её новая версия, а старая остаётся. Действует та, где сделок больше.
+New trades append a new version of the coin to the pack. Earlier versions remain. Use the version with the most trades.
 
-В `.content` перед сделками монеты стоят 12 байт: 4 служебных, число сделок (u32) и размер одной сделки (u32), он равен 71.
+### Content · 71 bytes per trade
 
-| Смещение | Тип | Поле |
+Each coin’s trades in `.content` start with a 12-byte prefix containing four metadata bytes, the trade count (u32), and the record size (u32), which is 71.
+
+| Offset | Type | Field |
 |---|---|---|
-| 0 | [u8; 8] | хеш кошелька |
-| 8 | u32 | слот |
-| 12 | u32 | номер транзакции в слоте |
-| 16 | u32 | порядок сделки внутри транзакции |
-| 20 | u8 | 1 — покупка |
-| 21 | f64 | токены |
-| 29 | f64 | SOL без комиссий |
-| 37 | f64 | виртуальные токены на кривой после сделки |
-| 45 | f64 | виртуальные SOL на кривой после сделки |
-| 53 | u8 | программа, 1 — кривая pump.fun |
-| 54 | u8 | флаги пары: `0x03` — обычная кривая к SOL, `0x20` — cashback |
-| 63 | f64 | время блока, мс |
+| 0 | [u8; 8] | Wallet hash |
+| 8 | u32 | Slot |
+| 12 | u32 | Transaction index within the slot |
+| 16 | u32 | Trade index within the transaction |
+| 20 | u8 | 1 for a buy |
+| 21 | f64 | Token amount |
+| 29 | f64 | SOL excluding fees |
+| 37 | f64 | Virtual token reserves after the trade |
+| 45 | f64 | Virtual SOL reserves after the trade |
+| 53 | u8 | Program (1 for the pump.fun curve) |
+| 54 | u8 | Pair flags (`0x03` for the standard SOL curve, `0x20` for cashback) |
+| 63 | f64 | Block time in milliseconds |
 
-Количества записаны в целых токенах и SOL, адаптер переводит их в атомарные единицы.
+The pack expresses amounts in tokens and SOL. The adapter converts them to atomic units.
 
-Хеш кошелька — это f64 из байтов адреса с 12-го по 19-й, прочитанных как u64: младшие 53 бита дают модуль, следующий бит — знак минус.
+The wallet hash is an f64 derived from address bytes 12 through 19 read as a u64. The low 53 bits give the magnitude and the next bit sets the sign.
 
-## Чего нет в паке
+## Data limitations
 
-| Чего нет | Что это значит для стратегии |
+| Missing data | Effect on strategies |
 |---|---|
-| Адреса кошелька | В `Key` кошелька лежит хеш, дополненный нулями. Кошельки можно сравнивать между собой, но нельзя найти в обозревателе |
-| Создателя монеты | `creator` приближённый: это кошелёк первой сделки |
-| Времени получения | `time` и `now` равны времени блока в целых секундах, порядок внутри секунды даёт `place`. Отказа `Late` не бывает, задержку задают `delay_slots` и `delay_txs` |
-| Части монет | Нет монет mayhem, монет не к SOL и монет с потерянным началом, поэтому активность по всему рынку занижена |
-| Части сделок | Если сделка потеряна, движок увидит разрыв в резервах и перестанет покупать монету. Если сделок нет дольше 10 секунд, в запись ставится `Gap`. В первые минуты записи монет ещё мало, и он может оказаться ложным |
+| Wallet addresses | The wallet `Key` contains a zero-padded hash. You can compare wallets but cannot look them up in an explorer. |
+| Coin creator | The adapter approximates `creator` with the wallet from the first trade. |
+| Receipt time | Both `time` and `now` use block time at whole-second precision. `place` orders trades within a second. Buys never receive `Late`. Set delays with `delay_slots` and `delay_txs`. |
+| Some coins | Excluding mayhem coins, non-SOL pairs, and coins with missing early history understates market activity. |
+| Some trades | Missing trades cause reserve mismatches that block further buys. The adapter inserts a `Gap` after more than 10 seconds without trades. Early in a recording, low coin counts can cause false gaps. |
