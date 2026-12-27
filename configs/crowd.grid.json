@@ -1,0 +1,5 @@
+{
+  "/strategy/buyers": [20, 30, 40],
+  "/strategy/exit/stop": [0.2, 0.3],
+  "/strategy/exit/take": [0.5, 1.0]
+}

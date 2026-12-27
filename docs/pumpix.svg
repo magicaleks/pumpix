@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="190" viewBox="0 0 1000 190">
+  <title>pumpix</title>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".3">
+      <stop stop-color="#0d1426"/>
+      <stop offset=".58" stop-color="#171932"/>
+      <stop offset="1" stop-color="#0d2b33"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#9de9ed" stroke-opacity=".14"/>
+    </pattern>
+  </defs>
+  <rect width="1000" height="190" rx="16" fill="url(#bg)"/>
+  <rect x="520" width="480" height="190" rx="16" fill="url(#grid)"/>
+  <g fill="none" stroke="#f4f8ff" stroke-width="14" stroke-linecap="round">
+    <path d="M62 65v80M116 92a27 27 0 1 1-54 0 27 27 0 1 1 54 0
+             M138 65v29a25 25 0 0 0 50 0V65m0 29v25
+             M213 119V65m0 21a21 21 0 0 1 42 0v33m0-33a21 21 0 0 1 42 0v33
+             M322 65v80M376 92a27 27 0 1 1-54 0 27 27 0 1 1 54 0
+             M399 65v54M424 65l46 54m0-54-46 54"/>
+  </g>
+  <circle cx="399" cy="40" r="8" fill="#55efc4"/>
+  <g stroke="#55efc4" stroke-width="2">
+    <path d="M540 132v32m20-47v31m40-40v50m20-77v48m20-73v49m60-8v39m40-40v52m20-76v41m20-62v47m40-64v54m20-68v42m60 18v41m40-57v64m20-96v57"/>
+    <path stroke-width="11" d="M540 140v18m20-34v16m40-24v31m20-56v25m20-48v23m60 14v16m40-17v32m20-54v22m20-42v20m40-38v30m20-46v16m60 44v18m40-48v39m20-79v40"/>
+  </g>
+  <g stroke="#aa92ff" stroke-width="2">
+    <path d="M580 115v41m80-105v51m20-24v54m40-38v60m80-103v51m60-85v59m20-26v71m40-44v53"/>
+    <path stroke-width="11" d="M580 124v23m80-79v22m20 0v31m40-16v31m80-74v22m60-56v32m20 0v46m40-18v27"/>
+  </g>
+  <path d="M520 36h460" stroke="#55efc4" stroke-opacity=".45" stroke-dasharray="4 5"/>
+</svg>

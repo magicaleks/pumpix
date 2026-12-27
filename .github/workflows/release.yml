@@ -1,0 +1,27 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal
+      - run: cargo test --locked
+      - run: cargo install --locked --path . --root dist --no-track
+      - run: tar -czf "pumpix-$GITHUB_REF_NAME-x86_64-linux.tar.gz" -C dist/bin . -C "$GITHUB_WORKSPACE" configs .env.example README.md docs/pumpix.svg
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "pumpix-$GITHUB_REF_NAME-x86_64-linux.tar.gz"
+        env:
+          GH_TOKEN: ${{ github.token }}

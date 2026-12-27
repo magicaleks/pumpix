@@ -1,0 +1,23 @@
+{
+  "run": {
+    "endpoint": "https://grpc.ams.shyft.to",
+    "dir": "storage/crowd",
+    "engine": {
+      "slippage_bps": 1500,
+      "tx_cost_lamports": 2005000,
+      "delay_slots": 0,
+      "delay_txs": 150,
+      "max_lag_ms": 200,
+      "max_buy_lamports": 200000000,
+      "max_positions": 5,
+      "daily_loss_lamports": 1000000000,
+      "idle_ms": 600000,
+      "sell_attempts": 5
+    }
+  },
+  "strategy": {
+    "buyers": 30,
+    "lamports": 100000000,
+    "exit": { "stop": 0.3, "take": 0.5, "trailing": null, "timeout_ms": 60000 }
+  }
+}
